@@ -55,7 +55,7 @@ class Source(http.server.BaseHTTPRequestHandler):
         try:
             for i in range(start, end + 1, 32768):
                 self.wfile.write(DATA[i:min(i + 32768, end + 1)])
-                time.sleep(.015)
+                time.sleep(.055 if self.server.slow else .015)
         except (ConnectionError, OSError):
             pass
         finally:
@@ -210,7 +210,7 @@ def run(args, work, server):
                 assert client.script("return document.getElementById('download-mode').value") == 'smart'
                 client.script("""
                     const mode = document.getElementById('download-mode');
-                    mode.value = 'fixed';
+                    mode.value = """ + json.dumps(args.mode) + """;
                     mode.dispatchEvent(new Event('change'));
                     document.getElementById('segments').value = '4';
                     document.getElementById('filename').value = 'native.bin';
@@ -218,6 +218,9 @@ def run(args, work, server):
                     document.getElementById('submit-external').click();
                 """)
                 target = work / 'native.bin'
+                if args.screenshot and args.mode != 'fixed':
+                    wait_for(lambda: server.peak >= 2, 'Parallel transfer did not start')
+                    capture_window(desktop.pid, args.screenshot, args.segment_tab)
                 wait_for(target.is_file, 'Firefox did not finish the native download', 40)
                 digest = hashlib.sha256(target.read_bytes()).hexdigest()
                 assert digest == hashlib.sha256(DATA).hexdigest()
@@ -233,9 +236,15 @@ def run(args, work, server):
                         return None
                     return next((t for t in tasks if t['status'] == 'Completed'), None)
                 task = wait_for(completed, 'Missing completed desktop task')
-                assert task['mode'] == 'fixed' and task['requested_segments'] == 4
-                assert task['origin'] == 'Firefox' and server.peak == 4
-                if args.screenshot:
+                assert task['mode'] == args.mode and task['requested_segments'] == 4
+                assert task['origin'] == 'Firefox'
+                if args.mode == 'fixed':
+                    assert server.peak == 4
+                else:
+                    assert server.peak >= 2
+                    if args.mode == 'capped':
+                        assert server.peak <= 4
+                if args.screenshot and args.mode == 'fixed':
                     capture_window(desktop.pid, args.screenshot, args.segment_tab)
                 print(f"PASS {task['mode']} peak={server.peak} segments={task['actual_segments']} SHA256={digest}")
             finally:
@@ -248,6 +257,7 @@ def run(args, work, server):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mode', choices=['smart', 'fixed', 'capped'], default='fixed')
     parser.add_argument('--screenshot', type=Path, help='Capture the visible test window using Pillow')
     parser.add_argument('--segment-tab', nargs=2, type=int, help='Client coordinates of the segment tab')
     parser.add_argument('--exe', type=Path, required=True)
@@ -259,6 +269,8 @@ if __name__ == '__main__':
         fixture.lock = threading.Lock()
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
         try:
-            run(parser.parse_args(), Path(temp), fixture)
+            options = parser.parse_args()
+            fixture.slow = bool(options.screenshot and options.mode != 'fixed')
+            run(options, Path(temp), fixture)
         finally:
             fixture.shutdown()

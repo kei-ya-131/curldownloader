@@ -639,3 +639,107 @@ fn changed_validator_prevents_publication_even_when_length_matches() {
         assert!(!task.target_dir.join(task.filename).exists());
     }
 }
+
+#[test]
+fn tail_handoff_survives_pause_and_restart_or_cancel() {
+    let data = payload(4 * MIB);
+    for cancel in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let ranges = requests.clone();
+        let server = TestHttpServer::controlled(
+            data,
+            Arc::new(move |stream, start, body| {
+                ranges.lock().unwrap().push(start);
+                if headers(stream, start, body.len(), data.len()) {
+                    for chunk in body.chunks(8192) {
+                        if stream.write_all(chunk).is_err() {
+                            break;
+                        }
+                        if start < MIB {
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                    }
+                }
+            }),
+        );
+        let mut h = EngineHarness::new(2);
+        let id = h.add_batch(&[format!("{}/file.bin", server.base_url)])[0].id;
+        set_mode(&h, id, DownloadMode::Fixed, 4);
+        h.start(id);
+        h.wait_for_segment(id, Duration::from_secs(15), |seg| {
+            seg.index >= 4 && seg.downloaded > 0 && seg.active
+        });
+        let dir = h.download_dir().to_owned();
+        if cancel {
+            h.engine.commands.send(EngineCommand::Cancel(id)).unwrap();
+            h.wait_for(id, TaskStatus::Cancelled, Duration::from_secs(5));
+            let path = h.shutdown_keep_files();
+            let mut restarted = EngineHarness::from_state(path, dir.clone());
+            restarted.wait_for(id, TaskStatus::Cancelled, Duration::from_secs(5));
+            assert!(!dir.join("file.bin").exists());
+        } else {
+            h.engine.commands.send(EngineCommand::Pause(id)).unwrap();
+            h.wait_for(id, TaskStatus::Paused, Duration::from_secs(5));
+            let path = h.shutdown_keep_files();
+            let mut restarted = EngineHarness::from_state(path, dir);
+            restarted.resume(id);
+            let done = restarted.wait_for(id, TaskStatus::Completed, Duration::from_secs(40));
+            assert!(done.segments.windows(2).all(|p| p[0].end + 1 == p[1].start));
+            assert_eq!(
+                sha256_hex(&std::fs::read(done.target_dir.join(done.filename)).unwrap()),
+                sha256_hex(data)
+            );
+        }
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&start| start == 0)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn small_files_finish_while_a_large_download_is_active() {
+    let large = payload(16 * MIB);
+    let small = payload(65536);
+    let busy = Arc::new(Traffic::default());
+    let big = busy.serve(large, false);
+    let tiny = Arc::new(Traffic::default()).serve(small, false);
+    let mut h = EngineHarness::new(1);
+    let tasks = h.add_batch(&[
+        format!("{}/file.bin", big.base_url),
+        format!("{}/file.bin", tiny.base_url),
+        format!("{}/file.bin", tiny.base_url),
+    ]);
+    for t in &tasks {
+        h.engine
+            .commands
+            .send(EngineCommand::UpdateDraft {
+                id: t.id,
+                url: t.original_url.clone(),
+                filename: format!("file-{}.bin", t.id),
+                target_dir: t.target_dir.clone(),
+                requested_segments: 2,
+                proxy: Default::default(),
+            })
+            .unwrap();
+    }
+    h.engine.commands.send(EngineCommand::StartAll).unwrap();
+    for t in &tasks[1..] {
+        let done = h.wait_for(t.id, TaskStatus::Completed, Duration::from_secs(20));
+        assert!(busy.bytes.load(Ordering::Relaxed) < large.len());
+        assert_eq!(
+            sha256_hex(&std::fs::read(done.target_dir.join(done.filename)).unwrap()),
+            sha256_hex(small)
+        );
+    }
+    let done = h.wait_for(tasks[0].id, TaskStatus::Completed, Duration::from_secs(30));
+    assert_eq!(
+        sha256_hex(&std::fs::read(done.target_dir.join(done.filename)).unwrap()),
+        sha256_hex(large)
+    );
+}
