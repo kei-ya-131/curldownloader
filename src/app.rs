@@ -4,9 +4,9 @@ use crate::{
     download::spawn_engine,
     ipc,
     model::{
-        CURRENT_SCHEMA_VERSION, CurlSource, EngineCommand, FileDecision, GlobalSettings, NewTask,
-        PersistedState, ProxyProtocol, ProxySettings, SegmentSnapshot, TaskId, TaskSnapshot,
-        TaskStatus,
+        CURRENT_SCHEMA_VERSION, CurlSource, DownloadMode, EngineCommand, FileDecision,
+        GlobalSettings, NewTask, PersistedState, ProxyProtocol, ProxySettings, SegmentSnapshot,
+        TaskId, TaskSnapshot, TaskStatus,
     },
     shell_dispatcher::{ShellDispatcher, ShellResult},
     storage, tray,
@@ -316,7 +316,9 @@ struct TaskDraft {
     filename: String,
     target_dir: PathBuf,
     target_dir_input: String,
-    segments: u8,
+    mode: DownloadMode,
+    segments: u16,
+    segment_input: String,
     proxy: ProxySettings,
     password_input: String,
     show_password: bool,
@@ -624,7 +626,9 @@ impl CurlDownloaderApp {
             filename: task.filename.clone(),
             target_dir: task.target_dir.clone(),
             target_dir_input: task.target_dir.display().to_string(),
+            mode: task.mode,
             segments: task.requested_segments,
+            segment_input: task.requested_segments.to_string(),
             proxy,
             password_input: String::new(),
             show_password: false,
@@ -732,7 +736,8 @@ impl CurlDownloaderApp {
                         self.show_batch_dialog = true;
                     }
                     ui.separator();
-                    ui.label("最大 curl");
+                    ui.label("背景 curl 程序上限")
+                        .on_hover_text("一個程序可同時下載多段；並行下載數在任務的分段設定調整。");
                     if ui
                         .add(egui::DragValue::new(&mut self.max_processes).range(1..=16))
                         .changed()
@@ -768,6 +773,13 @@ impl CurlDownloaderApp {
                         if ui.button("清除選取").clicked() {
                             self.checked_tasks.clear();
                         }
+                    }
+                    if ui
+                        .button("清除測速歷史")
+                        .on_hover_text("移除最近七日的網站測速紀錄，保留下載進度")
+                        .clicked()
+                    {
+                        let _ = self.engine_commands.send(EngineCommand::ClearSpeedHistory);
                     }
                     if ui
                         .button("清除已完成")
@@ -1000,7 +1012,15 @@ impl CurlDownloaderApp {
                     status_color(ui, task.status),
                     egui::RichText::new(status_label(task.status)).strong(),
                 );
-                ui.weak(format!("{} 段", task.actual_segments.max(1)));
+                ui.weak(format!(
+                    "{} 段 · 並行 {}",
+                    task.actual_segments.max(1),
+                    task.segments.iter().filter(|s| s.active).count()
+                ));
+                if task.status == TaskStatus::Downloading && task.analysis.reason.contains("重試")
+                {
+                    ui.weak(&task.analysis.reason);
+                }
                 ui.weak(curl_source_label(task.curl_source));
             });
             ui.add(
@@ -1071,35 +1091,51 @@ impl CurlDownloaderApp {
         }
     }
 
-    fn show_segments_tab(&mut self, ui: &mut egui::Ui, task: &TaskSnapshot) -> Option<TaskDraft> {
-        show_segment_history(ui, task);
-        let can_edit = matches!(
+    fn show_segments_tab(&mut self, ui: &mut egui::Ui, task: &TaskSnapshot) {
+        let can_edit = !matches!(
             task.status,
-            TaskStatus::Queued | TaskStatus::Paused | TaskStatus::Failed
+            TaskStatus::Completed | TaskStatus::Cancelled | TaskStatus::Finalizing
         );
-        let mut pending_update = None;
         if let Some(draft) = self.draft.as_mut() {
-            let mut changed = false;
-            ui.add_space(12.0);
-            card_frame(ui).show(ui, |ui| {
+            let original = (draft.mode, draft.segments);
+            card_frame(ui).show(ui,|ui|{
                 ui.heading("分段下載設定");
-                changed |= ui
-                    .add_enabled(
-                        can_edit,
-                        egui::Slider::new(&mut draft.segments, 1..=8).text("段"),
-                    )
-                    .changed();
-                ui.weak("下載開始後會固定分段數；完成後仍會保留每段歷史資料。");
-                if !can_edit {
-                    ui.weak("下載已開始，分段數已鎖定。");
-                }
+                ui.add_enabled_ui(can_edit,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        for mode in [DownloadMode::Smart,DownloadMode::Capped,DownloadMode::Fixed] {
+                            ui.selectable_value(&mut draft.mode,mode,mode.label());
+                        }
+                    });
+                    if draft.mode==DownloadMode::Legacy {
+                        ui.weak(format!("沿用舊版 {} 段，切換模式會保留現有進度。",draft.segments));
+                    } else if draft.mode!=DownloadMode::Smart {
+                        ui.horizontal(|ui|{
+                            ui.label(if draft.mode==DownloadMode::Fixed {"並行目標"}else{"並行上限"});
+                            let input=ui.add(egui::TextEdit::singleline(&mut draft.segment_input).desired_width(72.0));
+                            let valid=draft.segment_input.parse::<u16>().ok().filter(|n|*n>0);
+                            if let Some(n)=valid {
+                                if input.lost_focus() || ui.button("套用").clicked() {draft.segments=n;}
+                            } else {
+                                ui.colored_label(ui.visuals().error_fg_color,format!("請輸入 1 至 65,535 的整數，仍使用 {}",draft.segments));
+                            }
+                        });
+                    }
+                });
+                ui.weak("調低並行數後，已開始的傳輸會逐步完成。實際數量受網站、可用資源及剩餘分段限制。");
             });
-            if changed {
-                pending_update = Some(draft.clone());
+            if original != (draft.mode, draft.segments) {
+                let _ = self.engine_commands.send(EngineCommand::SetConcurrency {
+                    id: task.id,
+                    mode: draft.mode,
+                    limit: draft.segments,
+                });
             }
         }
-        pending_update
+        ui.add_space(8.0);
+        show_analysis(ui, task);
+        show_segment_history(ui, task);
     }
+
     fn show_inspector(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(16))
@@ -1158,9 +1194,7 @@ impl CurlDownloaderApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.inspector_tab == InspectorTab::Segments {
-                            if let Some(draft) = self.show_segments_tab(ui, &task) {
-                                self.send_draft(&draft);
-                            }
+                            self.show_segments_tab(ui, &task);
                             return;
                         }
 
@@ -1627,6 +1661,66 @@ fn show_proxy_card(
     }
 }
 
+fn show_analysis(ui: &mut egui::Ui, task: &TaskSnapshot) {
+    let a = &task.analysis;
+    let count = |n: usize| {
+        if n == 0 {
+            "未有數據".into()
+        } else {
+            n.to_string()
+        }
+    };
+    let speed = |bps: f64| {
+        if bps > 0.0 {
+            format_speed(bps)
+        } else {
+            "未有數據".into()
+        }
+    };
+    let ratio = a
+        .single_bps
+        .filter(|v| *v > 0.0 && task.current_bps > 0.0 && task.status == TaskStatus::Downloading)
+        .map_or_else(
+            || "未有數據".into(),
+            |v| format!("{:.2} 倍", task.current_bps / v),
+        );
+    card_frame(ui).show(ui, |ui| {
+        ui.heading("並行下載分析");
+        ui.label(format!(
+            "{}  ·  {}  ·  共 {} 段",
+            task.mode.label(),
+            task.total_size
+                .map_or_else(|| "大小未知".into(), format_bytes),
+            task.actual_segments
+        ));
+        ui.label(format!(
+            "目前 {}  ·  建議 {}  ·  已驗證 {}",
+            task.segments.iter().filter(|s| s.active).count(),
+            count(a.recommended),
+            count(a.verified)
+        ))
+        .on_hover_text("已驗證數量只表示本次觀察到的最高有效並行數，網站的實際上限可能更高。");
+        ui.label(format!(
+            "單線 {}  ·  實測最高 {}",
+            speed(a.single_bps.unwrap_or(0.0)),
+            speed(a.peak_bps)
+        ));
+        ui.label(format!(
+            "目前 {}  ·  加速倍率 {}",
+            if task.status == TaskStatus::Downloading {
+                speed(task.current_bps)
+            } else {
+                "—".into()
+            },
+            ratio
+        ));
+        if !a.reason.is_empty() {
+            ui.weak(&a.reason);
+        }
+    });
+    ui.add_space(8.0);
+}
+
 fn show_segment_history(ui: &mut egui::Ui, task: &TaskSnapshot) {
     ui.heading("分段下載歷史");
     ui.weak(format!(
@@ -1641,7 +1735,31 @@ fn show_segment_history(ui: &mut egui::Ui, task: &TaskSnapshot) {
         return;
     }
 
-    for segment in &task.segments {
+    let page_id = ui.make_persistent_id(("segment-page", task.id));
+    let pages = task.segments.len().div_ceil(32);
+    let mut page = ui
+        .data(|d| d.get_temp::<usize>(page_id))
+        .unwrap_or_default()
+        .min(pages - 1);
+    if pages > 1 {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(page > 0, egui::Button::new("上一頁"))
+                .clicked()
+            {
+                page -= 1;
+            }
+            ui.label(format!("{} / {} 頁", page + 1, pages));
+            if ui
+                .add_enabled(page + 1 < pages, egui::Button::new("下一頁"))
+                .clicked()
+            {
+                page += 1;
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(page_id, page));
+    }
+    for segment in task.segments.iter().skip(page * 32).take(32) {
         let range = if segment.end >= segment.start {
             format!("位元組 {}–{}", segment.start, segment.end)
         } else {
@@ -1787,8 +1905,10 @@ fn show_basic_info_card(
             ui,
             "分段",
             &format!(
-                "要求 {} 段／實際 {} 段",
-                task.requested_segments, task.actual_segments
+                "{} · 共 {} 段／並行下載 {} 段",
+                task.mode.label(),
+                task.actual_segments,
+                task.segments.iter().filter(|s| s.active).count()
             ),
         );
         show_detail_value(ui, "Range 支援", range_support_label(task.range_support));
@@ -2494,6 +2614,8 @@ mod tests {
             reauthorization_requested: false,
             origin: TaskOrigin::Gui,
             requested_segments: 1,
+            analysis: Default::default(),
+            mode: crate::model::DownloadMode::Legacy,
             actual_segments: 1,
             segments: Vec::new(),
             downloaded: 0,
@@ -2525,7 +2647,9 @@ mod tests {
             filename: task.filename.clone(),
             target_dir: task.target_dir.clone(),
             target_dir_input: task.target_dir.display().to_string(),
+            mode: task.mode,
             segments: task.requested_segments,
+            segment_input: task.requested_segments.to_string(),
             proxy: proxy_from_snapshot(task),
             password_input: String::new(),
             show_password: false,

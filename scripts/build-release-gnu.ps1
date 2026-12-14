@@ -1,7 +1,11 @@
+param([string]$Toolchain = 'stable-x86_64-pc-windows-gnu')
+
 $ErrorActionPreference = 'Stop'
 
 Set-Location (Join-Path $PSScriptRoot '..')
-$toolchain = 'stable-x86_64-pc-windows-gnu'
+if ($Toolchain -notmatch '^(stable|\d+\.\d+\.\d+)-x86_64-pc-windows-gnu$') {
+    throw 'Expected a stable or versioned x86_64-pc-windows-gnu Rust toolchain.'
+}
 $target = 'x86_64-pc-windows-gnu'
 $curlHash = '8D28C1093E0B6345917D2C1710C67F78F61834D76EF983EA9FB631C75E20312F'
 

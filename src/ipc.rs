@@ -1,8 +1,8 @@
 use crate::{
     controller::{ControllerCommand, SharedControllerState},
     model::{
-        ConfiguredTask, EngineCommand, FileDecision, ProxyProtocol, ProxySettings, TaskId,
-        TaskOrigin, TaskSnapshot, TaskStatus,
+        ConfiguredTask, DownloadMode, EngineCommand, FileDecision, ProxyProtocol, ProxySettings,
+        TaskId, TaskOrigin, TaskSnapshot, TaskStatus,
     },
     request_context::{self, SourceAuthorization, WireRequestContext},
     shell_foreground::{self, OpenTargetOutcome},
@@ -32,6 +32,14 @@ pub struct WireTaskSummary {
     pub origin: String,
     pub status: String,
     pub authorization: String,
+    #[serde(default)]
+    pub download_mode: DownloadMode,
+    #[serde(default)]
+    pub requested_segments: u16,
+    #[serde(default)]
+    pub actual_segments: u32,
+    #[serde(default)]
+    pub active_transfers: usize,
     pub reauthorization_requested: bool,
     pub downloaded: u64,
     pub total_size: Option<u64>,
@@ -76,6 +84,10 @@ fn task_summary(task: &TaskSnapshot) -> WireTaskSummary {
         origin: wire_origin_name(task.origin).into(),
         status: wire_status_name(task.status).into(),
         authorization: wire_authorization_name(task.authorization).into(),
+        download_mode: task.mode,
+        requested_segments: task.requested_segments,
+        actual_segments: task.actual_segments,
+        active_transfers: task.segments.iter().filter(|s| s.active).count(),
         reauthorization_requested: task.reauthorization_requested,
         downloaded: task.downloaded,
         total_size: task.total_size,
@@ -123,17 +135,20 @@ fn wire_origin_name(origin: TaskOrigin) -> &'static str {
     }
 }
 
-const DEFAULT_REQUESTED_SEGMENTS: u8 = 4;
-
-fn default_requested_segments() -> u8 {
-    DEFAULT_REQUESTED_SEGMENTS
+fn default_requested_segments() -> u32 {
+    4
 }
 
-fn validate_requested_segments(value: u8) -> Result<u8, String> {
-    if (1..=8).contains(&value) {
-        Ok(value)
+fn validate_requested_segments(value: u32, mode: DownloadMode) -> Result<u16, String> {
+    let max = if mode == DownloadMode::Legacy {
+        8
     } else {
-        Err("下載線程數量必須介乎 1 至 8".into())
+        u32::from(u16::MAX)
+    };
+    if (1..=max).contains(&value) {
+        Ok(value as u16)
+    } else {
+        Err(format!("並行下載數必須介乎 1 至 {max}"))
     }
 }
 
@@ -185,7 +200,9 @@ pub enum IpcRequest {
         filename: String,
         target_dir: String,
         #[serde(default = "default_requested_segments")]
-        requested_segments: u8,
+        requested_segments: u32,
+        #[serde(default)]
+        download_mode: DownloadMode,
         proxy: WireProxy,
         #[serde(default)]
         request_context: Option<WireRequestContext>,
@@ -927,13 +944,15 @@ fn dispatch_request(
             filename,
             target_dir,
             requested_segments,
+            download_mode,
             proxy,
             request_context,
         } => {
-            let requested_segments = match validate_requested_segments(requested_segments) {
-                Ok(value) => value,
-                Err(message) => return enqueue_error(request_id, "invalid_task", &message),
-            };
+            let requested_segments =
+                match validate_requested_segments(requested_segments, download_mode) {
+                    Ok(value) => value,
+                    Err(message) => return enqueue_error(request_id, "invalid_task", &message),
+                };
             let proxy = match proxy.into_proxy_settings() {
                 Ok(proxy) => proxy,
                 Err(message) => {
@@ -968,6 +987,7 @@ fn dispatch_request(
                         filename,
                         target_dir: target_dir.clone(),
                         requested_segments,
+                        mode: download_mode,
                         proxy,
                         request_id: Some(request_id.clone()),
                         request_context,
@@ -1735,6 +1755,7 @@ mod tests {
                 filename: "file.bin".into(),
                 target_dir: r"C:\Downloads".into(),
                 requested_segments: 1,
+                download_mode: DownloadMode::Legacy,
                 proxy: WireProxy::direct(),
                 request_context: Some(WireRequestContext {
                     headers: vec![WireRequestHeader::new("X-Test", "bad\r\nvalue")],
@@ -1760,11 +1781,17 @@ mod tests {
     }
 
     #[test]
-    fn requested_segments_accepts_only_one_through_eight() {
-        assert_eq!(validate_requested_segments(1), Ok(1));
-        assert_eq!(validate_requested_segments(8), Ok(8));
-        assert!(validate_requested_segments(0).is_err());
-        assert!(validate_requested_segments(9).is_err());
+    fn legacy_segment_limits_and_new_concurrency_limits_are_distinct() {
+        for mode in [DownloadMode::Capped, DownloadMode::Fixed] {
+            assert_eq!(validate_requested_segments(65535, mode), Ok(65535));
+            assert_eq!(validate_requested_segments(1, mode), Ok(1));
+            assert!(validate_requested_segments(65536, mode).is_err());
+            assert!(validate_requested_segments(0, mode).is_err());
+        }
+        assert_eq!(validate_requested_segments(1, DownloadMode::Legacy), Ok(1));
+        assert_eq!(validate_requested_segments(8, DownloadMode::Legacy), Ok(8));
+        assert!(validate_requested_segments(0, DownloadMode::Legacy).is_err());
+        assert!(validate_requested_segments(9, DownloadMode::Legacy).is_err());
     }
     #[test]
     fn pipe_retry_can_be_cancelled_before_opening_another_host_connection() {
@@ -1798,6 +1825,7 @@ mod tests {
             filename: "file.bin".into(),
             target_dir: r"C:\Downloads".into(),
             requested_segments: 1,
+            download_mode: DownloadMode::Legacy,
             proxy: WireProxy::direct(),
             request_context: None,
         });
@@ -2244,6 +2272,8 @@ mod tests {
             reauthorization_requested: false,
             origin: TaskOrigin::Gui,
             requested_segments: 4,
+            analysis: Default::default(),
+            mode: crate::model::DownloadMode::Legacy,
             actual_segments: 1,
             segments: Vec::new(),
             downloaded: id * 10,

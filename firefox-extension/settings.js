@@ -28,11 +28,22 @@
     }
   }
 
+  const mode = document.getElementById('download-mode');
+  const segments = document.getElementById('segments');
+  function updateMode() {
+    segments.disabled = mode.value === 'smart';
+    document.getElementById('concurrency-field').style.display = segments.disabled ? 'none' : '';
+    document.getElementById('concurrency-label').textContent = mode.value === 'fixed' ? '並行下載目標' : '並行下載上限';
+  }
+  mode.addEventListener('change', updateMode);
+
   function fillForm(download, defaults) {
     document.getElementById('url').value = download.url || '';
     document.getElementById('filename').value = download.filename || 'download.bin';
     document.getElementById('target-dir').value = download.targetDir || defaults.targetDir || '';
-    document.getElementById('segments').value = defaults.segments || 4;
+    mode.value = defaults.downloadMode || 'smart';
+    segments.value = defaults.segments || 4;
+    updateMode();
     const proxy = download.proxy || defaults.proxy;
     document.getElementById('proxy-enabled').checked = Boolean(proxy.enabled);
     document.getElementById('proxy-protocol').value = proxy.protocol || 'http';
@@ -47,7 +58,8 @@
     return {
       filename: document.getElementById('filename').value.trim(),
       targetDir: document.getElementById('target-dir').value.trim(),
-      segments: Number(document.getElementById('segments').value),
+      downloadMode: mode.value,
+      segments: segments.disabled && !segments.valueAsNumber ? 4 : segments.valueAsNumber,
       proxy: {
         enabled: document.getElementById('proxy-enabled').checked,
         protocol: document.getElementById('proxy-protocol').value,

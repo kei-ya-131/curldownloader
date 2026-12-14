@@ -27,9 +27,17 @@
           <button id="browse" type="button" class="secondary">瀏覽…</button>
         </span>
       </label>
-      <label>下載線程數量（分段）
-        <input id="segments" type="number" min="1" max="8" step="1" inputmode="numeric" required>
-        <small>來源不支援 Range 時會自動使用單線程。</small>
+      <label>下載模式
+        <select id="download-mode">
+          <option value="smart">智能</option>
+          <option value="capped">智能＋指定上限</option>
+          <option value="fixed">手動固定</option>
+        </select>
+        <small>智能模式會邊下載邊測速。來源不支援分段時使用單線。</small>
+      </label>
+      <label id="concurrency-field"><span id="concurrency-label">並行下載數</span>
+        <input id="segments" type="number" min="1" max="65535" step="1" inputmode="numeric" required>
+        <small>可設定 1 至 65,535。實際並行數受網站、剩餘分段及本機資源限制。</small>
       </label>
 
       <fieldset>

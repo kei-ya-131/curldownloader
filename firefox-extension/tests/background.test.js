@@ -1185,7 +1185,7 @@ test('manually stopped native host stops polling and closes its session', async 
   assert.equal(closeCalls, 1);
 });
 
-test('download segment count must be an integer from one through eight', () => {
+test('download concurrency validates mode and 16-bit positive integer limits', () => {
   const fake = makeFakeBrowser();
   const background = createBackground(fake.browser, { timers: false });
   const base = {
@@ -1195,8 +1195,10 @@ test('download segment count must be an integer from one through eight', () => {
   };
   assert.equal(background.validateForm({ ...base, segments: 1 }), null);
   assert.equal(background.validateForm({ ...base, segments: 8 }), null);
-  assert.match(background.validateForm({ ...base, segments: 0 }), /1 至 8/);
-  assert.match(background.validateForm({ ...base, segments: 9 }), /1 至 8/);
+  assert.equal(background.validateForm({ ...base, segments: 65535, downloadMode: 'fixed' }), null);
+  assert.match(background.validateForm({ ...base, downloadMode: 'other' }), /模式/);
+  assert.match(background.validateForm({ ...base, segments: 0 }), /1 至 65535/);
+  assert.match(background.validateForm({ ...base, segments: 65536 }), /1 至 65535/);
   assert.match(background.validateForm({ ...base, segments: 2.5 }), /整數/);
 });
 

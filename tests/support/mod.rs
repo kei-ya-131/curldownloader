@@ -268,6 +268,8 @@ pub struct TestHttpServer {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+pub type ResponseHandler = dyn Fn(&mut TcpStream, usize, &[u8]) + Send + Sync;
+
 pub struct Route {
     pub path: &'static str,
     pub body: &'static [u8],
@@ -305,6 +307,25 @@ impl TestHttpServer {
     }
 
     fn start_with_delay(routes: Vec<Route>, delay_ms: u64) -> Self {
+        Self::serve(routes, delay_ms, None)
+    }
+
+    pub fn controlled(body: &'static [u8], handler: Arc<ResponseHandler>) -> Self {
+        Self::serve(
+            vec![Route {
+                path: "/file.bin",
+                body,
+                ranges: true,
+                etag: "v1",
+                filename: "file.bin",
+                required_headers: Vec::new(),
+            }],
+            0,
+            Some(handler),
+        )
+    }
+
+    fn serve(routes: Vec<Route>, delay_ms: u64, handler: Option<Arc<ResponseHandler>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
@@ -331,9 +352,12 @@ impl TestHttpServer {
                                     required_headers: route.required_headers.clone(),
                                 })
                                 .collect::<Vec<_>>();
+                            let handler = handler.clone();
                             let _ = thread::Builder::new()
                                 .name("test-http-request".into())
-                                .spawn(move || serve_connection(stream, &routes, delay_ms));
+                                .spawn(move || {
+                                    serve_connection(stream, &routes, delay_ms, handler)
+                                });
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
@@ -367,7 +391,12 @@ impl Drop for TestHttpServer {
     }
 }
 
-fn serve_connection(mut stream: TcpStream, routes: &[Route], delay_ms: u64) {
+fn serve_connection(
+    mut stream: TcpStream,
+    routes: &[Route],
+    delay_ms: u64,
+    handler: Option<Arc<ResponseHandler>>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut request = Vec::new();
     let mut buffer = [0_u8; 1024];
@@ -460,6 +489,10 @@ fn serve_connection(mut stream: TcpStream, routes: &[Route], delay_ms: u64) {
         ));
     }
     response.push_str("Connection: close\r\n\r\n");
+    if let Some(handler) = handler.filter(|_| method == "GET" && body.len() > 1 && status != 416) {
+        handler(&mut stream, content_range.map_or(0, |r| r.0), body);
+        return;
+    }
     if stream.write_all(response.as_bytes()).is_ok() && method != "HEAD" && status != 416 {
         if delay_ms == 0 {
             let _ = stream.write_all(body);
@@ -532,12 +565,20 @@ impl EngineHarness {
         let task = snapshot.first().unwrap().clone();
         self.engine
             .commands
+            .send(EngineCommand::SetConcurrency {
+                id: task.id,
+                mode: curl_downloader::model::DownloadMode::Legacy,
+                limit: 1,
+            })
+            .unwrap();
+        self.engine
+            .commands
             .send(EngineCommand::UpdateDraft {
                 id: task.id,
                 url: task.original_url.clone(),
                 filename: task.filename.clone(),
                 target_dir: self.download_dir.clone(),
-                requested_segments: segments,
+                requested_segments: segments.into(),
                 proxy: ProxySettings::default(),
             })
             .unwrap();
@@ -576,6 +617,7 @@ impl EngineHarness {
             .commands
             .send(EngineCommand::AddConfigured {
                 task: ConfiguredTask {
+                    mode: curl_downloader::model::DownloadMode::Legacy,
                     url,
                     filename,
                     target_dir,
@@ -642,10 +684,11 @@ impl EngineHarness {
             .commands
             .send(EngineCommand::AddConfiguredWithOrigin {
                 task: ConfiguredTask {
+                    mode: curl_downloader::model::DownloadMode::Legacy,
                     url,
                     filename,
                     target_dir: self.download_dir.clone(),
-                    requested_segments,
+                    requested_segments: requested_segments.into(),
                     proxy: ProxySettings::default(),
                     request_id: None,
                     request_context,
@@ -703,6 +746,14 @@ impl EngineHarness {
         proxy.port = proxy_url.port().unwrap();
         proxy.username = username.to_owned();
         proxy.set_password(password.to_owned()).unwrap();
+        self.engine
+            .commands
+            .send(EngineCommand::SetConcurrency {
+                id,
+                mode: curl_downloader::model::DownloadMode::Legacy,
+                limit: 1,
+            })
+            .unwrap();
         self.engine
             .commands
             .send(EngineCommand::UpdateDraft {

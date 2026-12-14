@@ -97,14 +97,20 @@
 
   function buildEnqueueMessage(download, form, requestId, requestContext) {
     const proxy = form.proxy || {};
-    const segments = Number(form.segments);
+    const segments = form.segments === undefined ? 4 : Number(form.segments);
+    const downloadMode = form.downloadMode ?? 'smart';
+    if (!['smart', 'capped', 'fixed'].includes(downloadMode)) throw new Error('下載模式無效');
+    if (!Number.isInteger(segments) || segments < 1 || segments > 65535) {
+      throw new Error('並行下載數必須是 1 至 65535 的整數');
+    }
     const message = {
       type: 'enqueue',
       request_id: String(requestId),
       url: String(download.url),
       filename: String(form.filename || download.filename || '').trim(),
       target_dir: String(form.targetDir || '').trim(),
-      requested_segments: Number.isInteger(segments) && segments >= 1 && segments <= 8 ? segments : 4,
+      download_mode: downloadMode,
+      requested_segments: segments,
       proxy: {
         enabled: Boolean(proxy.enabled),
         protocol: String(proxy.protocol || 'http'),

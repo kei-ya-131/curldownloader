@@ -66,6 +66,11 @@ test('enqueue message serializes the complete proxy form', () => {
   assert.equal(message.filename, 'renamed.zip');
   assert.equal(message.target_dir, 'C:\\Downloads');
   assert.equal(message.requested_segments, 6);
+  assert.equal(message.download_mode, 'smart');
+  const capped = core.buildEnqueueMessage({ url: message.url }, { downloadMode: 'capped', segments: 65535 }, 'capped');
+  assert.equal(capped.download_mode, 'capped');
+  assert.equal(capped.requested_segments, 65535);
+  assert.throws(() => core.buildEnqueueMessage({ url: message.url }, { downloadMode: 'fixed', segments: 65536 }, 'bad'));
   assert.equal(message.url, 'https://example.test/a.zip');
   assert.equal(message.proxy.protocol, 'socks5h');
   assert.equal(message.proxy.port, 1080);

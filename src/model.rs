@@ -182,11 +182,32 @@ pub enum RangeSupport {
     Unsupported,
 }
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadMode {
+    #[default]
+    Legacy,
+    Smart,
+    Capped,
+    Fixed,
+}
+
+impl DownloadMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => "舊版分段",
+            Self::Smart => "智能",
+            Self::Capped => "智能＋指定上限",
+            Self::Fixed => "手動固定",
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SegmentState {
-    pub index: u8,
+    pub index: u32,
     pub start: u64,
     pub end: u64,
     pub downloaded: u64,
@@ -200,7 +221,7 @@ pub struct SegmentState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SegmentSnapshot {
-    pub index: u8,
+    pub index: u32,
     pub start: u64,
     pub end: u64,
     pub downloaded: u64,
@@ -238,8 +259,10 @@ pub struct DownloadTask {
     pub effective_url: Option<String>,
     pub filename: String,
     pub target_dir: PathBuf,
-    pub requested_segments: u8,
-    pub actual_segments: u8,
+    pub requested_segments: u16,
+    #[serde(default)]
+    pub mode: DownloadMode,
+    pub actual_segments: u32,
     pub total_size: Option<u64>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
@@ -288,6 +311,7 @@ impl DownloadTask {
             filename,
             target_dir,
             requested_segments: 4,
+            mode: DownloadMode::Legacy,
             actual_segments: 1,
             total_size: None,
             etag: None,
@@ -369,8 +393,19 @@ pub enum CurlSource {
     Embedded,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DownloadAnalysis {
+    pub recommended: usize,
+    pub verified: usize,
+    pub single_bps: Option<f64>,
+    pub peak_bps: f64,
+    pub limited: bool,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct TaskSnapshot {
+    pub analysis: DownloadAnalysis,
     pub id: TaskId,
     pub original_url: String,
     pub effective_url: Option<String>,
@@ -380,8 +415,9 @@ pub struct TaskSnapshot {
     pub authorization: SourceAuthorization,
     pub reauthorization_requested: bool,
     pub origin: TaskOrigin,
-    pub requested_segments: u8,
-    pub actual_segments: u8,
+    pub requested_segments: u16,
+    pub mode: DownloadMode,
+    pub actual_segments: u32,
     pub segments: Vec<SegmentSnapshot>,
     pub downloaded: u64,
     pub total_size: Option<u64>,
@@ -403,10 +439,11 @@ pub struct NewTask {
 }
 
 pub struct ConfiguredTask {
+    pub mode: DownloadMode,
     pub url: String,
     pub filename: String,
     pub target_dir: PathBuf,
-    pub requested_segments: u8,
+    pub requested_segments: u16,
     pub proxy: ProxySettings,
     pub request_id: Option<String>,
     pub request_context: Option<PreparedRequestContext>,
@@ -451,12 +488,17 @@ pub enum EngineCommand {
     ClearHistory,
     StartAll,
     PauseAll,
+    SetConcurrency {
+        id: TaskId,
+        mode: DownloadMode,
+        limit: u16,
+    },
     UpdateDraft {
         id: TaskId,
         url: String,
         filename: String,
         target_dir: PathBuf,
-        requested_segments: u8,
+        requested_segments: u16,
         proxy: ProxySettings,
     },
     UpdateProxy {
@@ -468,6 +510,7 @@ pub enum EngineCommand {
         password: Zeroizing<String>,
     },
     SetLastDownloadDir(PathBuf),
+    ClearSpeedHistory,
     SetMaxProcesses(u8),
     Shutdown,
 }

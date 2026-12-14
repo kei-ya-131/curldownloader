@@ -134,13 +134,21 @@ pub struct CurlRuntime {
 
 impl CurlRuntime {
     pub fn extract() -> io::Result<Self> {
-        if let Some(exe) = find_usable_curl_from_path(std::env::var_os("PATH").as_deref()) {
-            return Ok(Self {
-                exe,
-                root: PathBuf::new(),
-            });
+        match Self::extract_embedded() {
+            Ok(runtime) if curl_is_usable(&runtime.exe) => Ok(runtime),
+            result => {
+                let exe = find_usable_curl_from_path(std::env::var_os("PATH").as_deref())
+                    .ok_or_else(|| {
+                        result
+                            .err()
+                            .unwrap_or_else(|| io::Error::other("無法啟動 curl"))
+                    })?;
+                Ok(Self {
+                    exe,
+                    root: PathBuf::new(),
+                })
+            }
         }
-        Self::extract_embedded()
     }
 
     fn extract_embedded() -> io::Result<Self> {
@@ -187,8 +195,15 @@ impl CurlRuntime {
         hide_console_window(&mut command);
         let mut child = command.spawn()?;
         if let (Some(config), Some(mut stdin)) = (spec.stdin_config.take(), child.stdin.take()) {
-            stdin.write_all(config.as_bytes())?;
-            stdin.flush()?;
+            if let Err(error) = stdin
+                .write_all(config.as_bytes())
+                .and_then(|_| stdin.flush())
+            {
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
         }
         Ok(child)
     }
@@ -223,12 +238,32 @@ fn find_usable_curl_from_path(path_value: Option<&OsStr>) -> Option<PathBuf> {
 fn curl_is_usable(executable: &Path) -> bool {
     let mut command = Command::new(executable);
     command
-        .arg("--version")
+        .args(["--disable", "--version"])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     hide_console_window(&mut command);
-    command.status().is_ok_and(|status| status.success())
+    let Ok(output) = command.output() else {
+        return false;
+    };
+    let info = String::from_utf8_lossy(&output.stdout);
+    // %{json} requires curl 7.70.0. The compatibility path needs HTTP(S),
+    // byte ranges and stdin config but never assumes --parallel support.
+    let version = info.split_whitespace().nth(1).and_then(|version| {
+        let mut fields = version.split('.');
+        Some((
+            fields.next()?.parse::<u32>().ok()?,
+            fields.next()?.parse::<u32>().ok()?,
+        ))
+    });
+    output.status.success()
+        && version >= Some((7, 70))
+        && info.lines().any(|line| {
+            line.starts_with("Protocols:")
+                && ["http", "https"]
+                    .iter()
+                    .all(|p| line.split_whitespace().any(|v| v == *p))
+        })
 }
 
 fn hide_console_window(command: &mut Command) {
@@ -263,12 +298,7 @@ fn add_transfer_defaults(spec: &mut CurlCommandSpec) {
             "--silent",
             "--connect-timeout",
             "30",
-            "--retry",
-            "3",
-            "--retry-delay",
-            "1",
-            "--retry-max-time",
-            "60",
+            "--globoff",
         ]
         .into_iter()
         .map(Into::into),
@@ -309,6 +339,8 @@ pub fn build_range_probe(
     spec.args.extend([
         "--range".into(),
         "0-0".into(),
+        "--max-filesize".into(),
+        "1".into(),
         "--dump-header".into(),
         headers.as_os_str().into(),
         "--output".into(),
@@ -395,6 +427,89 @@ pub fn build_segment_transfer(
         url.into(),
     ]);
     Ok(spec)
+}
+
+// All URLs, per-transfer paths and credentials travel through stdin. Each
+// --next resets curl's local options, so every transfer gets its own config.
+pub fn parallel_segments(
+    task: &crate::model::DownloadTask,
+    context: Option<&RequestContext>,
+    work: &Path,
+    segments: &[&crate::model::SegmentState],
+) -> Result<CurlCommandSpec, String> {
+    let url = task.effective_url.as_deref().unwrap_or(&task.original_url);
+    let mut config = Zeroizing::new(String::new());
+    for (position, segment) in segments.iter().enumerate() {
+        if position != 0 {
+            config.push_str("next\n");
+        }
+        let index = segment.index;
+        let headers = work.join(format!("headers-segment-{index}.txt"));
+        let spec = build_segment_transfer(
+            &task.proxy,
+            context,
+            url,
+            segment.start,
+            segment.end,
+            0,
+            task.etag.as_deref().or(task.last_modified.as_deref()),
+            &headers,
+        )?;
+        if let Some(credentials) = spec.stdin_config {
+            config.push_str(&credentials);
+        }
+        let mut args = spec.args.iter().skip(1).peekable();
+        while let Some(arg) = args.next() {
+            let option = arg.to_str().ok_or("無效的 curl 參數")?;
+            if args.peek().is_none() {
+                config.push_str(&format!("url = \"{}\"\n", escape_config(url)?));
+                break;
+            }
+            match option {
+                "--config" => {
+                    args.next();
+                }
+                "--output" => {
+                    args.next();
+                    let path = work.join(format!("segment-{index}.part"));
+                    config.push_str(&format!(
+                        "output = \"{}\"\n",
+                        escape_config(path.to_str().ok_or("無效的分段路徑")?)?
+                    ));
+                }
+                "--show-error" => {} // Per-transfer errors use write-out, never fill the stderr pipe.
+                "--globoff" | "--location" | "--fail" | "--silent" | "--proxy-anyauth"
+                | "--socks5-basic" => {
+                    config.push_str(option.trim_start_matches('-'));
+                    config.push('\n');
+                }
+                _ => {
+                    let val = args
+                        .next()
+                        .and_then(|v| v.to_str())
+                        .ok_or("缺少 curl 參數")?;
+                    config.push_str(&format!(
+                        "{} = \"{}\"\n",
+                        option.trim_start_matches('-'),
+                        escape_config(val)?
+                    ));
+                }
+            }
+        }
+        config.push_str(&format!("write-out = \"{index} %{{exitcode}} %{{time_starttransfer}} %{{time_total}} %{{size_download}}\\n\"\n"));
+    }
+    Ok(CurlCommandSpec {
+        args: vec![
+            "--disable".into(),
+            "--parallel".into(),
+            "--parallel-immediate".into(),
+            "--parallel-max".into(),
+            segments.len().to_string().into(),
+            "--config".into(),
+            "-".into(),
+        ],
+        stdin_config: Some(config),
+    })
 }
 
 pub fn parse_probe(headers: &str, fallback_url: &str) -> Result<ProbeMetadata, String> {
