@@ -23,7 +23,7 @@ import winreg
 import zipfile
 
 helpers = runpy.run_path(str(Path(__file__).with_name('test-firefox-blob-download.py')))
-DATA = bytes(range(256)) * 32768
+DATA = b"".join(bytes([n % 251]) * 4096 for n in range(2048))
 
 
 class Source(http.server.BaseHTTPRequestHandler):
@@ -137,16 +137,20 @@ def capture_window(pid, destination, tab):
     hwnd = found[0]
     time.sleep(.7)
     if tab:
-        point = tab[0] + (tab[1] << 16)
+        user.SetForegroundWindow(hwnd)
+        time.sleep(.3)
         initial = wintypes.POINT()
         user.GetCursorPos(ctypes.byref(initial))
         location = wintypes.POINT(*tab)
         user.ClientToScreen(hwnd, ctypes.byref(location))
         try:
             user.SetCursorPos(location.x, location.y)
-            for msg, flags in [(0x200, 0), (0x201, 1), (0x202, 0)]:
-                user.PostMessageW(hwnd, msg, flags, point)
-                time.sleep(.2)
+            time.sleep(.4)
+            if user.WindowFromPoint(location) != hwnd or user.GetForegroundWindow() != hwnd:
+                raise RuntimeError("Test window is not the foreground target")
+            user.mouse_event(2, 0, 0, 0, 0)
+            user.mouse_event(4, 0, 0, 0, 0)
+            time.sleep(.5)
         finally:
             user.SetCursorPos(initial.x, initial.y)
     ImageGrab.grab(window=hwnd).save(destination)
@@ -217,6 +221,9 @@ def run(args, work, server):
                 wait_for(target.is_file, 'Firefox did not finish the native download', 40)
                 digest = hashlib.sha256(target.read_bytes()).hexdigest()
                 assert digest == hashlib.sha256(DATA).hexdigest()
+                # File publication precedes the final state commit. Avoid opening
+                # the old state during replacement on Windows.
+                time.sleep(1)
                 state = work / 'data' / 'state.json'
                 def completed():
                     try:

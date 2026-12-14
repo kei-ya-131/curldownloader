@@ -290,13 +290,38 @@ fn site_history_is_private_and_can_be_cleared() {
 
 #[test]
 fn slow_last_range_only_redistributes_unfinished_bytes() {
+    check_tail_recovery(false);
+}
+
+#[test]
+fn rate_limit_after_tail_handoff_keeps_the_verified_prefix() {
+    check_tail_recovery(true);
+}
+
+fn check_tail_recovery(throttle: bool) {
     let data = payload(4 * MIB);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let ranges = requests.clone();
     let server = TestHttpServer::controlled(
         data,
         Arc::new(move |stream, start, body| {
-            ranges.lock().unwrap().push((start, body.len()));
+            let first_retry_range = {
+                let mut observed = ranges.lock().unwrap();
+                let first = start > 0
+                    && start < MIB
+                    && !observed
+                        .iter()
+                        .any(|&(offset, _)| offset > 0 && offset < MIB);
+                observed.push((start, body.len()));
+                first
+            };
+            if throttle && first_retry_range {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                return;
+            }
             if headers(stream, start, body.len(), data.len()) {
                 for chunk in body.chunks(16 * 1024) {
                     if stream.write_all(chunk).is_err() {
@@ -318,6 +343,7 @@ fn slow_last_range_only_redistributes_unfinished_bytes() {
         sha256_hex(&std::fs::read(task.target_dir.join(task.filename)).unwrap()),
         sha256_hex(data)
     );
+    assert_eq!(task.analysis.limited, throttle);
     assert!(task.segments.len() > 4);
     assert!(
         task.segments
@@ -556,4 +582,60 @@ fn smart_vs_one_transfer() {
     }
     assert_eq!(runs[0].1, 1);
     assert!(runs[1].1 > 16 && runs[1].0 < runs[0].0);
+}
+
+#[test]
+fn single_stream_measures_the_whole_response_even_after_progress_ticks() {
+    let data = payload(3 * MIB);
+    let counts = Arc::new(Traffic::default());
+    let server = counts.serve(data, false);
+    let mut h = EngineHarness::new(1);
+    let id = h.add_batch(&[format!("{}/file.bin", server.base_url)])[0].id;
+    h.start(id);
+    let task = h.wait_for(id, TaskStatus::Completed, Duration::from_secs(20));
+    assert_eq!(task.analysis.verified, 1);
+    let bytes = task.analysis.single_bps.unwrap() * task.segments[0].active_millis as f64 / 1000.0;
+    assert!(
+        (bytes - data.len() as f64).abs() < 0.02 * data.len() as f64,
+        "{bytes}"
+    );
+    assert_eq!(
+        sha256_hex(&std::fs::read(task.target_dir.join(task.filename)).unwrap()),
+        sha256_hex(data)
+    );
+}
+
+#[test]
+fn changed_validator_prevents_publication_even_when_length_matches() {
+    let data = payload(4 * MIB);
+    let server = TestHttpServer::controlled(
+        data,
+        Arc::new(move |stream, start, body| {
+            let response = if body.len() == data.len() {
+                "200 OK".to_string()
+            } else {
+                format!(
+                    "206 Partial Content\r\nContent-Range: bytes {start}-{}/{}",
+                    start + body.len() - 1,
+                    data.len()
+                )
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {response}\r\nETag: v2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body);
+        }),
+    );
+    for n in [4, 1] {
+        let mut h = EngineHarness::new(2);
+        let id = h.add_and_start(format!("{}/file.bin", server.base_url), n);
+        let task = h.wait_for(id, TaskStatus::Failed, Duration::from_secs(8));
+        assert_eq!(
+            task.error.unwrap().kind,
+            curl_downloader::model::ErrorKind::SourceChanged
+        );
+        assert!(!task.target_dir.join(task.filename).exists());
+    }
 }

@@ -1098,30 +1098,50 @@ impl CurlDownloaderApp {
         );
         if let Some(draft) = self.draft.as_mut() {
             let original = (draft.mode, draft.segments);
-            card_frame(ui).show(ui,|ui|{
+            card_frame(ui).show(ui, |ui| {
                 ui.heading("分段下載設定");
-                ui.add_enabled_ui(can_edit,|ui|{
-                    ui.horizontal_wrapped(|ui|{
-                        for mode in [DownloadMode::Smart,DownloadMode::Capped,DownloadMode::Fixed] {
-                            ui.selectable_value(&mut draft.mode,mode,mode.label());
+                ui.add_enabled_ui(can_edit, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for mode in [
+                            DownloadMode::Smart,
+                            DownloadMode::Capped,
+                            DownloadMode::Fixed,
+                        ] {
+                            ui.selectable_value(&mut draft.mode, mode, mode.label());
                         }
                     });
-                    if draft.mode==DownloadMode::Legacy {
-                        ui.weak(format!("沿用舊版 {} 段，切換模式會保留現有進度。",draft.segments));
-                    } else if draft.mode!=DownloadMode::Smart {
-                        ui.horizontal(|ui|{
-                            ui.label(if draft.mode==DownloadMode::Fixed {"並行目標"}else{"並行上限"});
-                            let input=ui.add(egui::TextEdit::singleline(&mut draft.segment_input).desired_width(72.0));
-                            let valid=draft.segment_input.parse::<u16>().ok().filter(|n|*n>0);
-                            if let Some(n)=valid {
-                                if input.lost_focus() || ui.button("套用").clicked() {draft.segments=n;}
+                    if draft.mode == DownloadMode::Legacy {
+                        ui.label(format!(
+                            "沿用舊版 {} 段，切換模式會保留現有進度。",
+                            draft.segments
+                        ));
+                    } else if draft.mode != DownloadMode::Smart {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(if draft.mode == DownloadMode::Fixed {
+                                "並行目標"
                             } else {
-                                ui.colored_label(ui.visuals().error_fg_color,format!("請輸入 1 至 65,535 的整數，仍使用 {}",draft.segments));
+                                "並行上限"
+                            });
+                            let input = ui.add(
+                                egui::TextEdit::singleline(&mut draft.segment_input)
+                                    .desired_width(72.0),
+                            );
+                            if let Ok(n @ 1..) = draft.segment_input.parse::<u16>() {
+                                if ui.button("套用").clicked() || input.lost_focus() {
+                                    draft.segments = n;
+                                }
+                            } else {
+                                ui.colored_label(
+                                    ui.visuals().error_fg_color,
+                                    "請輸入 1 至 65,535 的整數",
+                                );
+                                ui.label(format!("仍使用 {}", draft.segments));
                             }
                         });
                     }
                 });
-                ui.weak("調低並行數後，已開始的傳輸會逐步完成。實際數量受網站、可用資源及剩餘分段限制。");
+                ui.label("調低並行數後，已開始的傳輸會逐步完成。");
+                ui.label("實際數量受網站、可用資源及剩餘分段限制。");
             });
             if original != (draft.mode, draft.segments) {
                 let _ = self.engine_commands.send(EngineCommand::SetConcurrency {
@@ -1685,6 +1705,8 @@ fn show_analysis(ui: &mut egui::Ui, task: &TaskSnapshot) {
             |v| format!("{:.2} 倍", task.current_bps / v),
         );
     card_frame(ui).show(ui, |ui| {
+        ui.set_min_width(ui.available_width().min(500.0));
+        ui.visuals_mut().override_text_color = Some(ui.visuals().strong_text_color());
         ui.heading("並行下載分析");
         ui.label(format!(
             "{}  ·  {}  ·  共 {} 段",
@@ -1715,7 +1737,7 @@ fn show_analysis(ui: &mut egui::Ui, task: &TaskSnapshot) {
             ratio
         ));
         if !a.reason.is_empty() {
-            ui.weak(&a.reason);
+            ui.label(&a.reason);
         }
     });
     ui.add_space(8.0);

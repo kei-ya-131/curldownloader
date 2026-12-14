@@ -378,6 +378,7 @@ struct ActiveJob {
     task_id: TaskId,
     segment: Option<u32>,
     response_range: Option<(u64, u64)>,
+    initial_payload_bytes: u64,
     kind: JobKind,
     batch: Vec<u32>,
     tail: Option<u32>,
@@ -1588,9 +1589,16 @@ impl Engine {
             }
             (JobKind::Single, Some(0))
         } else {
-            if self
-                .ensure_runtime()
-                .is_ok_and(|r| r.source() == CurlSource::Embedded)
+            // Resume the first interrupted range before starting later work.
+            // Only fresh ranges can share curl's direct-output batch.
+            let next = task.segments.iter().find(|segment| {
+                segment.downloaded < segment.end.saturating_sub(segment.start).saturating_add(1)
+                    && !self.segment_has_active(task.id, segment.index)
+            });
+            if next.is_some_and(|segment| segment.downloaded == 0)
+                && self
+                    .ensure_runtime()
+                    .is_ok_and(|r| r.source() == CurlSource::Embedded)
             {
                 let fresh = task
                     .segments
@@ -1614,10 +1622,7 @@ impl Engine {
                     return fresh.len();
                 }
             }
-            let Some(segment) = task.segments.iter().find(|segment| {
-                let expected = segment.end.saturating_sub(segment.start).saturating_add(1);
-                segment.downloaded < expected && !self.segment_has_active(task.id, segment.index)
-            }) else {
+            let Some(segment) = next else {
                 if self.task_ready_to_finalize(id) {
                     self.finalize_task(id);
                 }
@@ -1672,6 +1677,7 @@ impl Engine {
                 child,
                 segment: None,
                 response_range: None,
+                initial_payload_bytes: 0,
                 header_path: results,
                 metadata_path: None,
                 stop: false,
@@ -1704,6 +1710,7 @@ impl Engine {
         };
         let mut metadata_path = None;
         let mut response_range = None;
+        let mut initial_payload_bytes = 0;
         let mut spec: CurlCommandSpec;
         let request_context = self.runtime_contexts.get(&task.id);
         let stdout = match kind {
@@ -1736,6 +1743,7 @@ impl Engine {
                 let existing = fs::metadata(&output)
                     .map(|metadata| metadata.len())
                     .unwrap_or(0);
+                initial_payload_bytes = existing;
                 spec = curl::build_single_transfer(
                     &task.proxy,
                     request_context,
@@ -1806,6 +1814,7 @@ impl Engine {
                 task_id: task.id,
                 segment,
                 response_range,
+                initial_payload_bytes,
                 kind,
                 batch: Vec::new(),
                 tail: None,
@@ -1958,6 +1967,28 @@ impl Engine {
     }
 
     fn finish_job(&mut self, job: ActiveJob, outcome: CurlOutcome) {
+        if job.kind == JobKind::Single
+            && let Some(task) = self.task(job.task_id)
+            && matches!(
+                curl::parse_last_http_status(&outcome.headers),
+                Some(200 | 206)
+            )
+            && !payload_matches(task, job.initial_payload_bytes, &outcome.headers)
+        {
+            self.discard_task_parts(job.task_id);
+            if !job.stop {
+                self.fail_task(
+                    job.task_id,
+                    task_error(
+                        ErrorKind::SourceChanged,
+                        "來源版本或範圍已改變",
+                        "單線回應與探測或續傳位置不符",
+                        "重新下載",
+                    ),
+                );
+            }
+            return;
+        }
         if let (Some(index), Some((start, end)), Some(task)) =
             (job.segment, job.response_range, self.task_mut(job.task_id))
         {
@@ -2155,10 +2186,11 @@ impl Engine {
             );
             return;
         }
-        let Some(task) = self.task(job.task_id).cloned() else {
+        let Some(task) = self.task(job.task_id) else {
             return;
         };
-        let path = storage::task_work_dir(&task).join("payload.part");
+        let mode = task.mode;
+        let path = storage::task_work_dir(task).join("payload.part");
         let length = fs::metadata(&path)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
@@ -2181,12 +2213,14 @@ impl Engine {
             }
             task.last_error = None;
         }
-        self.controls.entry(job.task_id).or_default().observe(
-            task.mode,
+        let control = self.controls.entry(job.task_id).or_default();
+        control.observe(
+            mode,
             1,
-            length.saturating_sub(task.segments.first().map_or(0, |s| s.downloaded)) as f64
+            length.saturating_sub(job.initial_payload_bytes) as f64
                 / job.started_at.elapsed().as_secs_f64(),
         );
+        control.analysis.reason = "單段下載已完成".into();
         self.finalize_task(job.task_id);
     }
 
@@ -2205,6 +2239,7 @@ impl Engine {
         let mut samples = Vec::new();
         let mut bytes = 0u64;
         let mut valid = true;
+        let mut tail_retry = false;
         let mode = task.mode;
         let mut codes = HashMap::new();
         let mut timings = HashMap::new();
@@ -2228,6 +2263,7 @@ impl Engine {
                 }
             }
         }
+        let allow_tail_retry = !self.shutting_down;
         for idx in job.batch {
             let headers = fs::read_to_string(work.join(format!("headers-segment-{idx}.txt")))
                 .unwrap_or_default();
@@ -2264,6 +2300,22 @@ impl Engine {
             } else {
                 seg.downloaded = length;
             }
+            if job.tail.is_some()
+                && task.status == TaskStatus::Downloading
+                && allow_tail_retry
+                && matches!(curl::parse_last_http_status(&headers), Some(429 | 503))
+            {
+                tail_retry = true;
+                self.retry_transfer(
+                    id,
+                    &CurlOutcome {
+                        exit_code: 22,
+                        headers,
+                        stderr: String::new(),
+                    },
+                );
+                continue;
+            }
             if job.stop || task.status != TaskStatus::Downloading {
                 if seg.downloaded == seg.end - seg.start + 1 {
                     record_segment_completion(
@@ -2297,6 +2349,9 @@ impl Engine {
             }
         }
         if let Some(index) = job.tail {
+            if tail_retry {
+                return;
+            }
             if valid {
                 self.redistribute_tail(id, index);
             } else if self
@@ -2347,13 +2402,7 @@ impl Engine {
     ) {
         if curl::parse_last_http_status(&outcome.headers) == Some(200) {
             let Some(task) = self.task(id) else { return };
-            let unchanged =
-                curl::parse_probe(&outcome.headers, &task.original_url).is_ok_and(|meta| {
-                    (meta.total_size.is_none() || task.total_size == meta.total_size)
-                        && (task.etag.is_none() || task.etag == meta.etag)
-                        && (task.last_modified.is_none()
-                            || task.last_modified == meta.last_modified)
-                });
+            let unchanged = payload_matches(task, 0, &outcome.headers);
             self.discard_task_parts(id);
             if !unchanged {
                 self.fail_task(
@@ -3147,6 +3196,34 @@ fn transfer_error_kind(task: &DownloadTask, exit_code: i32, headers: &str) -> Er
         return ErrorKind::Http;
     }
     ErrorKind::Network
+}
+
+fn payload_matches(task: &DownloadTask, offset: u64, headers: &str) -> bool {
+    let Ok(meta) = curl::parse_probe(headers, &task.original_url) else {
+        return false;
+    };
+    if offset > 0 {
+        return task.total_size.or(meta.total_size).is_some_and(|size| {
+            size > offset
+                && validate_segment_response_headers(
+                    headers,
+                    (
+                        offset,
+                        size - 1,
+                        size,
+                        task.etag.as_deref(),
+                        task.last_modified.as_deref(),
+                    ),
+                )
+                .is_ok()
+        });
+    }
+    meta.http_code == 200
+        && (meta.total_size.is_none()
+            || task.total_size.is_none()
+            || task.total_size == meta.total_size)
+        && (task.etag.is_none() || task.etag == meta.etag)
+        && (task.last_modified.is_none() || task.last_modified == meta.last_modified)
 }
 
 fn validate_segment_response_headers(
