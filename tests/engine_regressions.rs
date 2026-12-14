@@ -908,7 +908,7 @@ fn serve_valid_range(mut stream: TcpStream, requests: &Mutex<Vec<String>>) {
     }
 }
 
-fn segment(index: u8, start: u64, end: u64, downloaded: u64) -> SegmentState {
+fn segment(index: u32, start: u64, end: u64, downloaded: u64) -> SegmentState {
     SegmentState {
         index,
         start,

@@ -4,6 +4,16 @@
 
 Curl Downloader is a portable download manager for Windows. It uses either the bundled curl or a usable curl found on `PATH`, with support for segmented downloads, resuming, per-task proxy settings, and task status management. The release directory contains only one `CurlDownloader.exe`; the same executable runs as the Firefox Native Messaging host in stdio mode, with no separate helper executable.
 
+## Version 0.5.0
+
+New desktop and Firefox tasks default to **Smart**. Under **Segment settings**, select **Smart with a cap** or **Fixed** to specify 1 to 65,535 simultaneous transfers. Existing tasks retain their original ranges. You can change concurrency while downloading. Lowering the target lets existing transfers drain. A file can contain more ranges than active transfers.
+
+Smart mode uses actual file data to measure throughput. It starts with one range or a recent site estimate, tries larger batches and backs off when extra transfers provide little benefit. The verified peak is an observation for this task. Actual concurrency depends on the source, file size and local resources. One bundled curl process can download many ranges. A compatible local curl is a fallback when the verified built-in version is unavailable.
+
+Site estimates expire after seven days and can be cleared separately from task history. Private Firefox tasks skip this cache. HTTP 429 and 503 delay further requests to the same site. Automatic retries wait 2, 4, 8, 16 and 32 seconds, longer when requested by the server.
+
+Update the desktop EXE and XPI together. Exit the old application from the system tray, keep your data and partial files, replace the executable and start it once to register its location. Back up your state before upgrading. Older versions cannot reliably read the new task format. See the [Windows verification notes](docs/adaptive-validation.md).
+
 ## Version 0.4.1
 
 - Fix repeated Firefox downloads failing with `invalid_request_context` when a Cookie or authorization header exceeds 8 KiB. Headers remain intact within the existing 48 KiB total request-context budget.
@@ -45,11 +55,11 @@ After a successful build, `dist\` is validated and contains only `CurlDownloader
 
 ## Use
 
-Enter an HTTP/HTTPS URL to create a task. Before starting the download, confirm the file name, absolute Windows download directory, segment count, and proxy settings. Task cards show progress, speed, ETA, status, and errors; completed tasks can open the downloaded file or its folder. When minimized, the application remains in the Windows system tray. Double-click the Cyber tray icon to restore the window.
+Enter an HTTP/HTTPS URL to create a task. Before starting the download, confirm the file name, absolute Windows download directory, download mode, and proxy settings. Task cards show progress, speed, ETA, status, and errors; completed tasks can open the downloaded file or its folder. When minimized, the application remains in the Windows system tray. Double-click the Cyber tray icon to restore the window.
 
 On Windows, downloads start only hidden curl child processes in the background and do not display CMD windows.
 
-Segment merging and folder opening run in the background so other tasks remain usable. Changing the source, destination, or segment count discards incompatible partial files before restarting; partial data is never reused for a different byte range. The selected task is revealed once when it moves into the completed section.
+Segment merging and folder opening run in the background so other tasks remain usable. Changing the source or destination discards incompatible partial files before restarting; partial data is never reused for a different byte range. The selected task is revealed once when it moves into the completed section.
 
 On Windows, DirectX 12 explicitly prefers a compatible integrated GPU; other devices are used when no compatible integrated GPU is available. An unreadable state file prevents startup and displays an error, preserving the existing task history.
 

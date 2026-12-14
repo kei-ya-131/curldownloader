@@ -51,6 +51,7 @@ fn repeated_proxy_downloads_preserve_large_firefox_cookies() {
             .commands
             .send(EngineCommand::AddConfiguredWithOrigin {
                 task: ConfiguredTask {
+                    mode: curl_downloader::model::DownloadMode::Legacy,
                     url,
                     filename: filename.clone(),
                     target_dir: harness.download_dir().to_path_buf(),

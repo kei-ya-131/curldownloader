@@ -1,6 +1,6 @@
 [package]
 name = "curl-downloader"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.97.1"
 
@@ -11,6 +11,7 @@ smoke-test-native-auth = []
 [dependencies]
 eframe = { version = "=0.35.0", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
 rfd = "0.15"
+httpdate = "1.0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -23,6 +24,7 @@ winreg = "0.52"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",

@@ -9,6 +9,7 @@
 
   const DEFAULTS = Object.freeze({
     targetDir: '',
+    downloadMode: 'smart',
     segments: 4,
     proxy: Object.freeze({
       enabled: false,
@@ -22,7 +23,7 @@
 
   function cleanSegments(value) {
     const segments = Number(value);
-    return Number.isInteger(segments) && segments >= 1 && segments <= 8
+    return Number.isInteger(segments) && segments >= 1 && segments <= 65535
       ? segments
       : DEFAULTS.segments;
   }
@@ -32,6 +33,8 @@
     const sourceProxy = source.proxy && typeof source.proxy === 'object' ? source.proxy : {};
     return {
       targetDir: typeof source.targetDir === 'string' ? source.targetDir : '',
+      downloadMode: ['fixed', 'capped'].includes(source.downloadMode)
+        && cleanSegments(source.segments) === Number(source.segments) ? source.downloadMode : 'smart',
       segments: cleanSegments(source.segments),
       proxy: {
         enabled: Boolean(sourceProxy.enabled),
