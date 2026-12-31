@@ -8,13 +8,14 @@ impl Engine {
             return;
         }
         let (&key, job) = self.active.iter().next().unwrap();
-        if job.stop || job.batch.len() < 2 || job.started_at.elapsed() < Duration::from_secs(1) {
+        if job.stop || job.batch.is_empty() || job.started_at.elapsed() < Duration::from_secs(1) {
             return;
         }
         let Some(task) = self.task(job.task_id) else {
             return;
         };
         if task.mode == DownloadMode::Legacy
+            || task.mode.single(task.requested_segments)
             || task.status != TaskStatus::Downloading
             || task.range_support != RangeSupport::Supported
             || task.etag.as_deref().is_none_or(|tag| tag.starts_with("W/"))
@@ -25,7 +26,12 @@ impl Engine {
         let Some(c) = self.controls.get(&task.id) else {
             return;
         };
-        if c.limit(task) < 2 || c.waiting() || c.tail_split {
+        if c.limit(task) < 2
+            || c.waiting()
+            || c.tail_split
+            || c.analysis.limited
+            || self.site_limits(task).0 == 1
+        {
             return;
         }
         let mut unfinished = task
@@ -69,9 +75,15 @@ impl Engine {
         let last = &task.segments[pos];
         let offset = last.start + last.downloaded;
         let remaining = last.end + 1 - offset;
-        let count = available.min((remaining / (128 * 1024)) as usize);
+        let count = if task.mode == DownloadMode::Fixed {
+            available.min((remaining / (128 * 1024)) as usize)
+        } else {
+            available
+                .min(c.analysis.verified)
+                .min((remaining / (8 * 1024 * 1024)) as usize)
+        };
         if last.downloaded != 0 && count > 1 {
-            let mut next = task.actual_segments;
+            let mut next = task.segments.iter().map(|s| s.index).max().unwrap_or(0) + 1;
             let ranges = split_ranges(remaining, count as u32)
                 .into_iter()
                 .map(|(start, end)| {
@@ -92,7 +104,7 @@ impl Engine {
             prefix.end = offset - 1;
             record_segment_completion(prefix, current_unix_ms());
             task.segments.splice(pos + 1..pos + 1, ranges);
-            task.actual_segments = next;
+            task.actual_segments = task.segments.len() as u32;
             c.analysis.reason = "末段加速，已分配剩餘範圍".into();
             c.tail_split = true;
             if let Err(err) = self.persist() {

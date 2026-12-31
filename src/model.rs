@@ -7,6 +7,11 @@ use crate::request_context::{PreparedRequestContext, SourceAuthorization, Stored
 
 pub type TaskId = u64;
 
+pub fn domain_for(value: &str) -> Option<String> {
+    let url = url::Url::parse(value).ok()?;
+    url.host_str().map(str::to_owned)
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ProxyProtocol {
     #[default]
@@ -192,15 +197,32 @@ pub enum DownloadMode {
     Smart,
     Capped,
     Fixed,
+    Single,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SiteRule {
+    pub mode: DownloadMode,
+    pub limit: u16,
+    pub per_second: Option<u16>,
+}
+pub type SiteRules = std::collections::BTreeMap<String, SiteRule>;
+fn legacy_explicit() -> bool {
+    true
 }
 
 impl DownloadMode {
+    pub fn single(self, limit: u16) -> bool {
+        self == Self::Single || (matches!(self, Self::Capped | Self::Fixed) && limit == 1)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Legacy => "舊版分段",
             Self::Smart => "智能",
             Self::Capped => "智能＋指定上限",
             Self::Fixed => "手動固定",
+            Self::Single => "單線下載",
         }
     }
 }
@@ -254,6 +276,18 @@ pub struct TaskError {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct DownloadTask {
+    #[serde(default)]
+    pub recheck: bool,
+    #[serde(default)]
+    pub confirmation: bool,
+    #[serde(default)]
+    pub generation: u32,
+    #[serde(default)]
+    pub retained: u64,
+    #[serde(default = "legacy_explicit")]
+    pub explicit_mode: bool,
+    #[serde(default)]
+    pub traffic: TrafficTotals,
     pub id: TaskId,
     pub original_url: String,
     pub effective_url: Option<String>,
@@ -293,6 +327,17 @@ pub struct DownloadTask {
 }
 
 impl DownloadTask {
+    pub(crate) fn validator(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|v| !v.trim().is_empty() && !v.starts_with("W/"))
+            .or_else(|| {
+                self.last_modified
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+            })
+    }
+
     pub fn new(id: TaskId, url: &str, filename: String, target_dir: PathBuf) -> Self {
         Self::new_with_origin(id, url, filename, target_dir, TaskOrigin::Gui)
     }
@@ -310,6 +355,12 @@ impl DownloadTask {
             effective_url: None,
             filename,
             target_dir,
+            recheck: false,
+            confirmation: false,
+            generation: 0,
+            retained: 0,
+            explicit_mode: true,
+            traffic: TrafficTotals::default(),
             requested_segments: 4,
             mode: DownloadMode::Legacy,
             actual_segments: 1,
@@ -393,8 +444,45 @@ pub enum CurlSource {
     Embedded,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct TrafficTotals {
+    pub requests: u64,
+    pub received: u64,
+    pub duplicate: u64,
+    #[serde(default)]
+    pub retained_ranges: Vec<(u64, u64)>,
+}
+impl TrafficTotals {
+    pub(crate) fn record(&mut self, s: &SegmentState, len: u64) {
+        let delta = len.saturating_sub(s.downloaded);
+        if delta == 0 {
+            return;
+        }
+        self.received = self.received.saturating_add(delta);
+        let left = s.start.saturating_add(s.downloaded);
+        let right = s.start.saturating_add(len);
+        for &(start, end) in &self.retained_ranges {
+            self.duplicate = self
+                .duplicate
+                .saturating_add(right.min(end).saturating_sub(left.max(start)));
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DownloadAnalysis {
+    pub policy: String,
+    pub requests: u64,
+    pub received: u64,
+    pub duplicate: u64,
+    pub proxy_status: Option<u16>,
+    pub source_status: Option<u16>,
+    pub curl_code: Option<i32>,
+    pub retries: usize,
+    pub wait_seconds: u64,
+    pub stalled: bool,
+    pub confirm_restart: bool,
+    pub retained: u64,
     pub recommended: usize,
     pub verified: usize,
     pub single_bps: Option<f64>,
@@ -439,6 +527,7 @@ pub struct NewTask {
 }
 
 pub struct ConfiguredTask {
+    pub inherit_site: bool,
     pub mode: DownloadMode,
     pub url: String,
     pub filename: String,
@@ -456,6 +545,19 @@ pub struct ConfiguredTaskAcceptance {
 }
 
 pub enum EngineCommand {
+    SetSiteRule {
+        host: String,
+        rule: Option<SiteRule>,
+        response: Sender<Result<(), String>>,
+    },
+    GetSites {
+        response: Sender<(SiteRules, Vec<String>)>,
+    },
+    LookupSite {
+        host: String,
+        destination: Option<String>,
+        response: Sender<Option<SiteRule>>,
+    },
     Add(NewTask),
     AddBatch(Vec<NewTask>),
     AddConfigured {
@@ -478,6 +580,7 @@ pub enum EngineCommand {
         response: Sender<Result<(), String>>,
     },
     Start(TaskId),
+    ConfirmRestart(TaskId),
     Pause(TaskId),
     Cancel(TaskId),
     CancelWithResponse {

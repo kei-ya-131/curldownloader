@@ -4,13 +4,15 @@
 
 Curl Downloader is a portable download manager for Windows. It uses either the bundled curl or a usable curl found on `PATH`, with support for segmented downloads, resuming, per-task proxy settings, and task status management. The release directory contains only one `CurlDownloader.exe`; the same executable runs as the Firefox Native Messaging host in stdio mode, with no separate helper executable.
 
-## Version 0.5.0
+## Smart downloads and site rules
 
-New desktop and Firefox tasks default to **Smart**. Under **Segment settings**, select **Smart with a cap** or **Fixed** to specify 1 to 65,535 simultaneous transfers. Existing tasks retain their original ranges. You can change concurrency while downloading. Lowering the target lets existing transfers drain. A file can contain more ranges than active transfers.
+New desktop and Firefox tasks start with one continuous transfer in **Smart** mode. Actual file data provides the speed sample. Smart mode keeps short downloads on one transfer and tests higher concurrency when enough work remains and the source can be verified. The verified peak describes this task only. Available capacity depends on the site, file size and local resources.
 
-Smart mode uses actual file data to measure throughput. It starts with one range or a recent site estimate, tries larger batches and backs off when extra transfers provide little benefit. The verified peak is an observation for this task. Actual concurrency depends on the source, file size and local resources. One bundled curl process can download many ranges. A compatible local curl is a fallback when the verified built-in version is unavailable.
+**Segment settings** also offers **Smart with a cap**, **Fixed** and **Single**. Numeric settings accept 1 to 65,535. Single mode and an explicit limit of one normally use one content GET plus probes and redirects. Switching an existing segmented task to Single fills outstanding gaps in sequence. If the version cannot be verified, the app retains progress and asks before starting over.
 
-Site estimates expire after seven days and can be cleared separately from task history. Private Firefox tasks skip this cache. HTTP 429 and 503 delay further requests to the same site. Automatic retries wait 2, 4, 8, 16 and 32 seconds, longer when requested by the server.
+Use **Site management** to set a mode and request rate per domain. Firefox can override the mode for one download. Clearing seven-day observations preserves rules and active deadlines. Private Firefox observations and deadlines stay in memory.
+
+HTTP 429 and 503 pause new requests to the same site. Transient failures allow eight retries after 2, 4, 8, 16 and 32 seconds, then 2, 5 and 15 minutes. Longer server deadlines take precedence and survive restarts for ordinary downloads. Segment settings shows traffic counters and lets you copy diagnostics without URLs or credentials.
 
 Update the desktop EXE and XPI together. Exit the old application from the system tray, keep your data and partial files, replace the executable and start it once to register its location. Back up your state before upgrading. Older versions cannot reliably read the new task format. See the [Windows verification notes](docs/adaptive-validation.md).
 

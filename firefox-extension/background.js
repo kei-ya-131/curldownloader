@@ -172,7 +172,7 @@
     if (!String(form.filename || '').trim()) return '下載名稱不可為空';
     if (!pathIsAbsolute(String(form.targetDir || '').trim())) return '下載目錄必須是 Windows 絕對路徑';
     const segments = form.segments === undefined ? 4 : Number(form.segments);
-    if (!['smart', 'fixed', 'capped'].includes(form.downloadMode ?? 'smart')) return '下載模式無效';
+    if (!['smart', 'fixed', 'capped', 'single'].includes(form.downloadMode ?? 'smart')) return '下載模式無效';
     if (!Number.isInteger(segments)) return '並行下載數必須是整數';
     if (segments < 1 || segments > 65535) return '並行下載數必須介乎 1 至 65535';
     const proxy = form.proxy || {};
@@ -1184,9 +1184,16 @@
     if (message.type === 'resolve-file-conflict') return sendTaskAction(message);
     if (message.type === 'get-defaults') {
       try {
-        const response = await sendNativeWithRetry({ type: 'get_defaults', ...startupFields(Boolean(message.autoStart), message.startIntentUnixMs) });
+        const context = pendingDownloads.get(message.downloadId)?.requestContext;
+        let site = message.site;
+        let destination;
+        try {
+          if (context?.initialUrl) site = new URL(context.initialUrl).hostname;
+          if (context?.finalUrl) destination = new URL(context.finalUrl).hostname;
+        } catch (_error) { /* use available hosts only */ }
+        const response = await sendNativeWithRetry({ type: 'get_defaults', ...(site ? { site } : {}), ...(destination ? { destination } : {}), ...startupFields(Boolean(message.autoStart), message.startIntentUnixMs) });
         return response && response.type === 'defaults'
-          ? { ok: true, targetDir: response.target_dir || '' }
+          ? { ok: true, targetDir: response.target_dir || '', ...(response.site_rule ? { siteRule: response.site_rule } : {}) }
           : { ok: false, error: '無法讀取 Curl Downloader 預設目錄。' };
       } catch (_error) {
         return nativeUnavailable();

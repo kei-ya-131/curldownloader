@@ -1,5 +1,8 @@
 mod adaptive;
 mod history;
+mod layout;
+mod recovery;
+mod sites;
 mod tail;
 use crate::{
     curl::{self, CurlCommandSpec, CurlOutcome, CurlRuntime},
@@ -115,28 +118,14 @@ fn initial_ranges(
     mode: DownloadMode,
     requested: u16,
 ) -> Vec<(u64, u64)> {
-    if total == 0 || support != RangeSupport::Supported {
+    if total == 0
+        || support != RangeSupport::Supported
+        || mode.single(requested)
+        || matches!(mode, DownloadMode::Smart | DownloadMode::Capped)
+    {
         return vec![(0, total.saturating_sub(1))];
     }
-    if mode == DownloadMode::Legacy {
-        return split_ranges(total, u32::from(requested));
-    }
-    const MIB: u64 = 1 << 20;
-    let chunk = match total / MIB {
-        0..=3 => total,
-        4..=31 => MIB,
-        32..=255 => 2 * MIB,
-        256..=1023 => 4 * MIB,
-        1024..=10239 => 8 * MIB,
-        _ => (16 * MIB).max(total.div_ceil(u16::MAX as u64)),
-    };
-    let count = total.div_ceil(chunk);
-    if mode == DownloadMode::Fixed && count < u64::from(requested) {
-        return split_ranges(total, u32::from(requested));
-    }
-    (0..count)
-        .map(|i| (i * chunk, (i * chunk).saturating_add(chunk).min(total) - 1))
-        .collect()
+    split_ranges(total, requested.into())
 }
 
 pub fn resume_offset(start: u64, end: u64, existing: u64) -> io::Result<Option<(u64, u64)>> {
@@ -382,6 +371,9 @@ struct ActiveJob {
     kind: JobKind,
     batch: Vec<u32>,
     tail: Option<u32>,
+    split: bool,
+    progress: HashMap<u32, (u64, Instant)>,
+    timeout: bool,
     child: Child,
     header_path: PathBuf,
     metadata_path: Option<PathBuf>,
@@ -420,6 +412,8 @@ struct FinalizationControl {
 }
 
 struct Engine {
+    small_since: Option<Instant>,
+    rules: SiteRules,
     history: history::History,
     state_path: PathBuf,
     settings: GlobalSettings,
@@ -437,6 +431,8 @@ struct Engine {
     finalization_sender: Sender<FinalizationComplete>,
     meters: HashMap<TaskId, ProgressMeter>,
     controls: HashMap<TaskId, Control>,
+    windows: HashMap<String, sites::Window>,
+    deadlines: HashMap<String, u64>,
     cooldowns: HashMap<String, (Instant, Duration)>,
     runtime: Option<CurlRuntime>,
     curl_source: CurlSource,
@@ -539,7 +535,22 @@ impl Engine {
         if state_dirty {
             let _ = storage::save_state(&state_path, &state);
         }
+        let deadlines = sites::deadlines(&state_path);
+        let now = current_unix_ms();
+        let cooldowns = deadlines
+            .iter()
+            .filter(|(_, at)| **at > now)
+            .map(|(key, at)| {
+                (
+                    key.clone(),
+                    (Instant::now(), Duration::from_millis(*at - now)),
+                )
+            })
+            .collect();
         Self {
+            deadlines,
+            small_since: None,
+            rules: sites::load_rules(&state_path),
             history: history::History::load(&state_path),
             state_path,
             settings: state.settings,
@@ -557,7 +568,8 @@ impl Engine {
             finalization_sender,
             meters: HashMap::new(),
             controls: HashMap::new(),
-            cooldowns: HashMap::new(),
+            windows: HashMap::new(),
+            cooldowns,
             runtime: None,
             curl_source: CurlSource::NotStarted,
             events,
@@ -607,6 +619,9 @@ impl Engine {
             self.schedule_round_robin();
             if last_tick.elapsed() >= Duration::from_millis(500) {
                 self.refresh_progress();
+                self.check_stalls();
+                self.check_live();
+                self.sample_parallel();
                 self.check_tail();
                 self.retry_terminal_work_dir_cleanup();
                 self.publish_snapshot();
@@ -685,6 +700,28 @@ impl Engine {
                 let _ = response.send(result);
             }
             EngineCommand::Remove(id) => self.remove_task(id),
+            EngineCommand::SetSiteRule {
+                host,
+                rule,
+                response,
+            } => {
+                let _ = response.send(self.set_rule(&host, rule));
+            }
+            EngineCommand::GetSites { response } => {
+                let _ = response.send((self.rules.clone(), self.history_rows()));
+            }
+            EngineCommand::LookupSite {
+                host,
+                destination,
+                response,
+            } => {
+                let lookup =
+                    |name: &str| sites::host_key(name).and_then(|k| self.rules.get(&k).copied());
+                let _ = response.send(sites::combine(
+                    lookup(&host),
+                    destination.as_deref().and_then(lookup),
+                ));
+            }
             EngineCommand::ClearHistory => self.clear_history(),
             EngineCommand::StartAll => {
                 for id in self
@@ -715,6 +752,7 @@ impl Engine {
                     self.pause_task(id);
                 }
             }
+            EngineCommand::ConfirmRestart(id) => self.confirm_restart(id),
             EngineCommand::SetConcurrency { id, mode, limit } => {
                 if limit == 0 {
                     return;
@@ -727,7 +765,19 @@ impl Engine {
                         return;
                     }
                     task.mode = mode;
+                    task.explicit_mode = true;
                     task.requested_segments = limit;
+                    if task.status == TaskStatus::Downloading
+                        && task.actual_segments > 1
+                        && mode.single(limit)
+                    {
+                        task.status = TaskStatus::Queued;
+                        self.stop_task_jobs(id);
+                        self.pending_start.insert(id);
+                        let _ = self.persist();
+                        self.publish_snapshot();
+                        return;
+                    }
                     if task.status == TaskStatus::Downloading {
                         self.queue_work(id);
                     }
@@ -806,6 +856,8 @@ impl Engine {
             TaskOrigin::Gui,
         );
         task.mode = DownloadMode::Smart;
+        task.explicit_mode = false;
+        sites::inherit(&self.rules, &mut task, None);
         task.created_unix_ms = current_unix_ms();
         self.tasks.push(task);
         let _ = self.persist();
@@ -858,6 +910,8 @@ impl Engine {
             return Err("無效的並行下載數".into());
         }
         task.requested_segments = new_task.requested_segments;
+        task.explicit_mode = !new_task.inherit_site;
+        sites::inherit(&self.rules, &mut task, runtime_context.as_ref());
         task.proxy = new_task.proxy;
         task.created_unix_ms = current_unix_ms();
         let target = task.target_dir.join(&task.filename);
@@ -928,13 +982,15 @@ impl Engine {
                 .is_some_and(|tag| !tag.starts_with("W/"))
                 || task.last_modified.is_some())
             && !task.segments.is_empty();
-        if !preserve {
+        let preserve = preserve || task.segments.iter().any(|s| s.downloaded > 0);
+        if !preserve && task.retained == 0 {
             self.schedule_work_cleanup(id, task.clone());
         }
         if let Some(task) = self.task_mut(id) {
             // Continue from the exact resource that supplied the newly captured
             // authorization context. Curl must not fetch the redirect origin
             // and attach these credentials to it again.
+            task.recheck = preserve;
             task.original_url = new_final;
             task.effective_url = None;
             if !preserve {
@@ -1127,6 +1183,9 @@ impl Engine {
     }
 
     fn request_start(&mut self, id: TaskId) {
+        if self.task(id).is_some_and(|t| t.confirmation) {
+            return;
+        }
         self.cleanup_stopped_task_work_dirs();
         if self.pending_work_cleanup.contains_key(&id) || self.finalizations.contains_key(&id) {
             self.pending_start.insert(id);
@@ -1147,7 +1206,10 @@ impl Engine {
                 if !self.prepare_target_for_start(id) {
                     return;
                 }
-                if self.task(id).is_some_and(|task| task.total_size.is_none()) {
+                if self
+                    .task(id)
+                    .is_some_and(|task| task.total_size.is_none() || task.recheck)
+                {
                     self.begin_probe(id);
                 } else {
                     self.start_task(id);
@@ -1420,6 +1482,7 @@ impl Engine {
             return;
         };
         let task = &mut self.tasks[index];
+        sites::inherit(&self.rules, task, self.runtime_contexts.get(&id));
         if task.proxy.enabled && task.proxy.requires_password && task.proxy.password.is_none() {
             task.status = TaskStatus::NeedsProxyPassword;
             return;
@@ -1478,11 +1541,33 @@ impl Engine {
             );
             return;
         }
+        if !recovery::reliable(task)
+            && !task.segments.is_empty()
+            && (task.actual_segments > 1 || task.segments.iter().any(|s| s.downloaded > 0))
+        {
+            if task.segments.iter().any(|s| s.downloaded > 0) {
+                self.fail_task(
+                    id,
+                    task_error(
+                        ErrorKind::SourceChanged,
+                        "無法核對部分檔版本",
+                        "來源沒有可靠版本標記，已保留進度",
+                        "確認是否從頭下載",
+                    ),
+                );
+                return;
+            }
+            task.segments.clear();
+        }
         if task.segments.is_empty() {
             let total = task.total_size.unwrap_or(0);
             let ranges = initial_ranges(
                 total,
-                task.range_support,
+                if recovery::reliable(task) {
+                    task.range_support
+                } else {
+                    RangeSupport::Unsupported
+                },
                 task.mode,
                 task.requested_segments,
             );
@@ -1504,6 +1589,7 @@ impl Engine {
             self.fail_task(id, err);
             return;
         }
+        layout::compact(task);
         task.status = TaskStatus::Downloading;
         self.seed_history(id);
         self.meters.entry(id).or_default().resume(current_unix_ms());
@@ -1523,6 +1609,43 @@ impl Engine {
         for job in self.active.values() {
             slots = slots.saturating_sub(job.batch.len().max(1));
         }
+        // With only one process an uninterrupted GET cannot yield. Reserve a
+        // bounded chance to probe and serve small files before committing it.
+        let mut priority = None;
+        if processes == 1 && self.active.is_empty() && self.queue.len() > 1 {
+            let ready = |id: &TaskId| {
+                self.task(*id).is_some_and(|t| {
+                    !self.controls.get(id).is_some_and(Control::waiting)
+                        && !self.cooldowns.contains_key(&adaptive::site_key(t))
+                })
+            };
+            let next = self
+                .queue
+                .iter()
+                .position(|id| {
+                    ready(id)
+                        && self.task(*id).is_some_and(|t| {
+                            t.status == TaskStatus::Downloading
+                                && t.total_size.is_some_and(|size| size < 1024 * 1024)
+                        })
+                })
+                .or_else(|| {
+                    self.queue.iter().position(|id| {
+                        ready(id)
+                            && self
+                                .task(*id)
+                                .is_some_and(|t| t.status == TaskStatus::Probing)
+                    })
+                });
+            if let Some(i) = next
+                && self.small_since.get_or_insert_with(Instant::now).elapsed()
+                    < Duration::from_secs(3)
+            {
+                let id = self.queue.remove(i).unwrap();
+                self.queue.push_front(id);
+                priority = Some(id);
+            }
+        }
         for _ in 0..self.queue.len() {
             if self.active.len() >= processes || slots == 0 {
                 break;
@@ -1538,16 +1661,59 @@ impl Engine {
                 self.queue_work(id);
                 continue;
             }
-            let free = self.allowance(task, slots);
+            if task.status == TaskStatus::Downloading
+                && task.actual_segments > 1
+                && self.task_ready_to_finalize(id)
+            {
+                self.finalize_task(id);
+                continue;
+            }
+            let key = adaptive::site_key(task);
+            let capacity = self.allowance(task, slots);
+            let unscheduled = task.actual_segments > 1
+                && task.segments.iter().any(|s| {
+                    s.downloaded < s.end - s.start + 1 && !self.segment_has_active(id, s.index)
+                });
+            let manual = self.site_limits(task).1;
+            let domains = self.manual_rates(task);
+            let allowed = self
+                .windows
+                .entry(key.clone())
+                .or_default()
+                .available(Instant::now(), manual);
+            let allowed = domains.iter().fold(allowed, |free, (domain, n)| {
+                let w = self.windows.entry(domain.clone()).or_default();
+                free.min(w.manual_available(*n))
+            });
+            let free = capacity.min(allowed);
+            self.controls.entry(id).or_default().rate_wait = allowed == 0;
             if free == 0 {
-                if !self.task_has_active(id) {
+                if !self.task_has_active(id) || unscheduled && capacity > 0 {
                     self.queue_work(id);
+                }
+                if priority == Some(id) && capacity > 0 && allowed == 0 {
+                    break;
                 }
                 continue;
             }
+            if priority.is_none() {
+                self.small_since = None;
+            }
             let used = self.start_next_job(id, free);
             slots = slots.saturating_sub(used);
-            if used > 0 && used < free {
+            if used > 0 {
+                self.windows.entry(key).or_default().admit(used);
+                for (domain, _) in domains {
+                    self.windows.entry(domain).or_default().admit(used);
+                }
+                let active = self.in_flight(id);
+                let c = self.controls.entry(id).or_default();
+                c.dispatched = active;
+                if let Some(t) = self.task_mut(id) {
+                    t.traffic.requests = t.traffic.requests.saturating_add(used as u64);
+                }
+            }
+            if used > 0 && used < capacity && self.task(id).is_some_and(|t| t.actual_segments > 1) {
                 self.queue_work(id);
             }
         }
@@ -1630,6 +1796,21 @@ impl Engine {
             };
             (JobKind::Segment, Some(segment.index))
         };
+        if kind == JobKind::Single
+            && !recovery::reliable(&task)
+            && task.segments.iter().any(|s| s.downloaded > 0)
+        {
+            self.fail_task(
+                id,
+                task_error(
+                    ErrorKind::SourceChanged,
+                    "無法核對部分檔版本",
+                    "來源沒有可靠版本標記，已保留進度",
+                    "確認是否從頭下載",
+                ),
+            );
+            return 0;
+        }
         let result = self.spawn_job(&task, work, kind, segment);
         if let Err(error) = result {
             let diagnostic = error.to_string();
@@ -1674,6 +1855,9 @@ impl Engine {
                 kind: JobKind::Segment,
                 batch,
                 tail: None,
+                split: false,
+                progress: HashMap::new(),
+                timeout: false,
                 child,
                 segment: None,
                 response_range: None,
@@ -1720,7 +1904,7 @@ impl Engine {
                 spec = curl::build_head_probe(
                     &task.proxy,
                     request_context,
-                    &task.original_url,
+                    task.effective_url.as_deref().unwrap_or(&task.original_url),
                     &header_path,
                 )
                 .map_err(io::Error::other)?;
@@ -1732,7 +1916,7 @@ impl Engine {
                 spec = curl::build_range_probe(
                     &task.proxy,
                     request_context,
-                    &task.original_url,
+                    task.effective_url.as_deref().unwrap_or(&task.original_url),
                     &header_path,
                 )
                 .map_err(io::Error::other)?;
@@ -1750,7 +1934,7 @@ impl Engine {
                     task.effective_url.as_deref().unwrap_or(&task.original_url),
                     &output,
                     existing,
-                    task.etag.as_deref().or(task.last_modified.as_deref()),
+                    task.validator(),
                     &header_path,
                 )
                 .map_err(io::Error::other)?;
@@ -1784,7 +1968,7 @@ impl Engine {
                     segment_state.start,
                     segment_state.end,
                     existing,
-                    task.etag.as_deref().or(task.last_modified.as_deref()),
+                    task.validator(),
                     &header_path,
                 )
                 .map_err(io::Error::other)?;
@@ -1818,6 +2002,9 @@ impl Engine {
                 kind,
                 batch: Vec::new(),
                 tail: None,
+                split: false,
+                progress: HashMap::new(),
+                timeout: false,
                 child,
                 header_path,
                 metadata_path,
@@ -1848,11 +2035,15 @@ impl Engine {
         for job_id in job_ids {
             let mut exit_code = None;
             if let Some(job) = self.active.get_mut(&job_id) {
-                if job.stop {
+                if job.stop || job.timeout {
                     let _ = job.child.kill();
                 }
                 if let Ok(Some(status)) = job.child.try_wait() {
-                    exit_code = Some(status.code().unwrap_or(-1));
+                    exit_code = Some(if job.timeout {
+                        28
+                    } else {
+                        status.code().unwrap_or(-1)
+                    });
                 }
             }
             let Some(exit_code) = exit_code else { continue };
@@ -1966,7 +2157,68 @@ impl Engine {
         }
     }
 
-    fn finish_job(&mut self, job: ActiveJob, outcome: CurlOutcome) {
+    // A successful HTTPS tunnel is not a response from the download site.
+    fn origin_headers(&mut self, id: TaskId, headers: String) -> String {
+        let Some(task) = self.task(id) else {
+            return headers;
+        };
+        if !task.proxy.enabled
+            || !matches!(
+                task.proxy.protocol,
+                ProxyProtocol::Http | ProxyProtocol::Https
+            )
+            || !task
+                .effective_url
+                .as_ref()
+                .unwrap_or(&task.original_url)
+                .to_ascii_lowercase()
+                .starts_with("https://")
+        {
+            return headers;
+        }
+        let normalized = headers.replace("\r\n", "\n");
+        let mut blocks = normalized.split("\n\n");
+        while let Some(block) = blocks.next() {
+            let Some(status) = block
+                .lines()
+                .next()
+                .and_then(|s| s.split_whitespace().nth(1)?.parse::<u16>().ok())
+            else {
+                break;
+            };
+            if status != 407
+                && (status != 200
+                    || (!block
+                        .to_ascii_lowercase()
+                        .contains("connection established")
+                        && !blocks.clone().any(|b| b.trim_start().starts_with("HTTP/"))
+                        && block
+                            .lines()
+                            .any(|l| l.to_ascii_lowercase().starts_with("content-"))))
+            {
+                break;
+            }
+            self.controls.entry(id).or_default().analysis.proxy_status = Some(status);
+            if status == 407 {
+                continue;
+            }
+            if status == 200 {
+                return blocks.collect::<Vec<_>>().join("\n\n");
+            }
+            break;
+        }
+        headers
+    }
+    fn finish_job(&mut self, job: ActiveJob, mut outcome: CurlOutcome) {
+        outcome.headers = self.origin_headers(job.task_id, outcome.headers);
+        if job.kind == JobKind::Single
+            && let Some(t) = self.task_mut(job.task_id)
+            && let Ok(meta) = fs::metadata(storage::task_work_dir(t).join("payload.part"))
+            && let Some(s) = t.segments.first_mut()
+        {
+            t.traffic.record(s, meta.len());
+            s.downloaded = meta.len();
+        }
         if job.kind == JobKind::Single
             && let Some(task) = self.task(job.task_id)
             && matches!(
@@ -1975,19 +2227,19 @@ impl Engine {
             )
             && !payload_matches(task, job.initial_payload_bytes, &outcome.headers)
         {
-            self.discard_task_parts(job.task_id);
+            self.rollback_payload(&job);
             if !job.stop {
-                self.fail_task(
-                    job.task_id,
-                    task_error(
-                        ErrorKind::SourceChanged,
-                        "來源版本或範圍已改變",
-                        "單線回應與探測或續傳位置不符",
-                        "重新下載",
-                    ),
-                );
+                self.recheck_source(job.task_id);
             }
             return;
+        }
+        if job.kind == JobKind::Single
+            && !matches!(
+                curl::parse_last_http_status(&outcome.headers),
+                Some(200 | 206)
+            )
+        {
+            self.rollback_payload(&job);
         }
         if let (Some(index), Some((start, end)), Some(task)) =
             (job.segment, job.response_range, self.task_mut(job.task_id))
@@ -1998,6 +2250,7 @@ impl Engine {
             if let Some(seg) = task.segments.iter_mut().find(|s| s.index == index) {
                 let previous = start - seg.start;
                 let len = fs::metadata(&path).map_or(previous, |m| m.len());
+                task.traffic.record(seg, len);
                 let expected = (
                     start,
                     end,
@@ -2014,7 +2267,7 @@ impl Engine {
                         .and_then(|file| file.set_len(previous))
                         .is_err()
                     {
-                        self.discard_task_parts(job.task_id);
+                        self.cleanup_if_empty(job.task_id);
                         if !job.stop {
                             self.fail_task(
                                 job.task_id,
@@ -2029,15 +2282,33 @@ impl Engine {
                         return;
                     }
                     seg.downloaded = previous;
+                    if !job.stop && curl::parse_last_http_status(&outcome.headers) == Some(206) {
+                        self.recheck_source(job.task_id);
+                        return;
+                    }
                 } else {
                     seg.downloaded = len;
                 }
             }
         }
         if job.stop {
+            if job.split
+                && !self.shutting_down
+                && self
+                    .task(job.task_id)
+                    .is_some_and(|t| t.status == TaskStatus::Downloading)
+            {
+                self.handoff_single(&job, &outcome.headers);
+            } else if job.split
+                && let Some(t) = self.task(job.task_id)
+            {
+                let _ = fs::remove_file(storage::task_work_dir(t).join("segment-0.part"));
+            }
             return;
         }
-        if self.retry_transfer(job.task_id, &outcome) {
+        if self.redirected(job.task_id, &outcome.headers)
+            || self.retry_transfer(job.task_id, &outcome)
+        {
             return;
         }
         match job.kind {
@@ -2124,6 +2395,7 @@ impl Engine {
                     "重新下載",
                 ),
             );
+            self.cleanup_if_empty(job.task_id);
             return;
         }
         if empty {
@@ -2135,6 +2407,9 @@ impl Engine {
             return;
         }
         self.range_probe.remove(&job.task_id);
+        if !self.verify_probe(job.task_id, &meta) {
+            return;
+        }
         if let Some(task) = self.task_mut(job.task_id) {
             task.last_error = None;
             task.effective_url = Some(meta.effective_url);
@@ -2213,6 +2488,12 @@ impl Engine {
             }
             task.last_error = None;
         }
+        self.windows
+            .entry(adaptive::site_key(
+                &self.tasks[self.task_index(job.task_id).unwrap()],
+            ))
+            .or_default()
+            .success();
         let control = self.controls.entry(job.task_id).or_default();
         control.observe(
             mode,
@@ -2220,7 +2501,9 @@ impl Engine {
             length.saturating_sub(job.initial_payload_bytes) as f64
                 / job.started_at.elapsed().as_secs_f64(),
         );
-        control.analysis.reason = "單段下載已完成".into();
+        if !control.analysis.limited {
+            control.analysis.reason = "單段下載已完成".into();
+        }
         self.finalize_task(job.task_id);
     }
 
@@ -2267,6 +2550,7 @@ impl Engine {
         for idx in job.batch {
             let headers = fs::read_to_string(work.join(format!("headers-segment-{idx}.txt")))
                 .unwrap_or_default();
+            let headers = self.origin_headers(id, headers);
             let Some(task) = self.task_mut(id) else {
                 return;
             };
@@ -2280,7 +2564,8 @@ impl Engine {
             add_segment_active_time(seg, elapsed);
             let path = work.join(format!("segment-{idx}.part"));
             let length = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if length > seg.end - seg.start + 1
+            task.traffic.record(seg, length);
+            let invalid_response = length > seg.end - seg.start + 1
                 || length > 0
                     && validate_segment_response_headers(
                         &headers,
@@ -2292,9 +2577,21 @@ impl Engine {
                             task.last_modified.as_deref(),
                         ),
                     )
-                    .is_err()
-            {
-                let _ = fs::remove_file(&path);
+                    .is_err();
+            if invalid_response {
+                if fs::remove_file(&path).is_err() {
+                    task.confirmation = true;
+                    self.fail_task(
+                        id,
+                        task_error(
+                            ErrorKind::Disk,
+                            "無法隔離無效的分段",
+                            "請檢查工作目錄",
+                            "保留進度並檢查磁碟",
+                        ),
+                    );
+                    return;
+                }
                 valid = false;
                 seg.downloaded = 0;
             } else {
@@ -2326,6 +2623,10 @@ impl Engine {
                 }
                 continue;
             }
+            if invalid_response && curl::parse_last_http_status(&headers) == Some(206) {
+                self.recheck_source(id);
+                continue;
+            }
             let code =
                 codes
                     .get(&idx)
@@ -2344,7 +2645,7 @@ impl Engine {
                         .saturating_add(elapsed.as_millis() as u64),
                 );
             }
-            if !self.retry_transfer(id, &outcome) {
+            if !self.redirected(id, &outcome.headers) && !self.retry_transfer(id, &outcome) {
                 self.finish_segment(id, idx, None, outcome);
             }
         }
@@ -2358,7 +2659,7 @@ impl Engine {
                 .task(id)
                 .is_some_and(|t| t.status == TaskStatus::Downloading)
             {
-                self.discard_task_parts(id);
+                self.cleanup_if_empty(id);
                 self.fail_task(
                     id,
                     task_error(
@@ -2385,10 +2686,10 @@ impl Engine {
             }
             if let (Some(first), Some(last)) = (samples.first(), samples.last()) {
                 let bps = bytes as f64 / (last.0 - first.0).max(0.000001);
-                self.controls
-                    .entry(id)
-                    .or_default()
-                    .observe(mode, peak as usize, bps);
+                let c = self.controls.entry(id).or_default();
+                if !c.attempted || !matches!(mode, DownloadMode::Smart | DownloadMode::Capped) {
+                    c.observe(mode, peak as usize, bps);
+                }
             }
         }
     }
@@ -2401,21 +2702,15 @@ impl Engine {
         outcome: CurlOutcome,
     ) {
         if curl::parse_last_http_status(&outcome.headers) == Some(200) {
+            self.note_restriction(id, true);
             let Some(task) = self.task(id) else { return };
             let unchanged = payload_matches(task, 0, &outcome.headers);
-            self.discard_task_parts(id);
-            if !unchanged {
-                self.fail_task(
-                    id,
-                    task_error(
-                        ErrorKind::SourceChanged,
-                        "來源版本已改變",
-                        "來源未接受原版本的範圍要求",
-                        "重新下載",
-                    ),
-                );
+            if task.segments.iter().any(|s| s.downloaded > 0) || !unchanged {
+                self.recheck_source(id);
                 return;
             }
+            self.stop_task_jobs(id);
+            self.cleanup_if_empty(id);
             self.queue.retain(|queued| *queued != id);
             if let Some(task) = self.task_mut(id) {
                 task.status = TaskStatus::Queued;
@@ -2455,7 +2750,7 @@ impl Engine {
         };
         let path = storage::task_work_dir(task).join(format!("segment-{segment_index}.part"));
         if let Err(error) = validate_segment(&path, segment.start, segment.end) {
-            self.discard_task_parts(id);
+            self.cleanup_if_empty(id);
             self.fail_task(
                 id,
                 task_error(
@@ -2478,7 +2773,7 @@ impl Engine {
                 task.last_modified.as_deref(),
             ),
         ) {
-            self.discard_task_parts(id);
+            self.cleanup_if_empty(id);
             self.fail_task(
                 id,
                 task_error(
@@ -2490,6 +2785,10 @@ impl Engine {
             );
             return;
         }
+        self.windows
+            .entry(adaptive::site_key(task))
+            .or_default()
+            .success();
         if let Some(task) = self.task_mut(id) {
             if let Some(segment) = task
                 .segments
@@ -2505,8 +2804,8 @@ impl Engine {
     }
 
     fn mark_firefox_authorization_required(&mut self, id: TaskId, headers: &str) -> bool {
-        let Some(status) =
-            curl::parse_last_http_status(headers).filter(|status| matches!(status, 401 | 403))
+        let Some(status) = curl::parse_last_http_status(headers)
+            .filter(|status| matches!(status, 401 | 403 | 410))
         else {
             return false;
         };
@@ -2643,6 +2942,8 @@ impl Engine {
                         task.pending_target_fingerprint = None;
                         task.last_error = None;
                         task.completed_unix_ms = Some(current_unix_ms());
+                        task.retained = 0;
+                        task.traffic.retained_ranges.clear();
                         task.status = TaskStatus::Completed;
                     }
                 }
@@ -2733,6 +3034,9 @@ impl Engine {
         if let Some(task) = self.task_mut(id) {
             let mut error = error;
             error.diagnostic = sanitize_diagnostic(&error.diagnostic, &task.proxy);
+            if error.kind == ErrorKind::SourceChanged {
+                task.confirmation = true;
+            }
             task.last_error = Some(error);
             task.status = TaskStatus::Failed;
         }
@@ -2786,14 +3090,16 @@ impl Engine {
                         continue;
                     }
                     let path = work.join(format!("segment-{}.part", segment.index));
-                    segment.downloaded = fs::metadata(path)
-                        .map(|metadata| metadata.len())
-                        .unwrap_or(0);
+                    if let Ok(meta) = fs::metadata(path) {
+                        task.traffic.record(segment, meta.len());
+                        segment.downloaded = meta.len();
+                    }
                 }
             } else if let Some(segment) = task.segments.first_mut() {
-                segment.downloaded = fs::metadata(work.join("payload.part"))
-                    .map(|metadata| metadata.len())
-                    .unwrap_or(0);
+                if let Ok(meta) = fs::metadata(work.join("payload.part")) {
+                    task.traffic.record(segment, meta.len());
+                    segment.downloaded = meta.len();
+                }
             }
             let downloaded = task.segments.iter().map(|segment| segment.downloaded).sum();
             self.meters
@@ -2811,11 +3117,52 @@ impl Engine {
                 let downloaded = task.segments.iter().map(|segment| segment.downloaded).sum();
                 let meter = self.meters.get(&task.id);
                 TaskSnapshot {
-                    analysis: self
-                        .controls
-                        .get(&task.id)
-                        .map(|c| c.analysis.clone())
-                        .unwrap_or_default(),
+                    analysis: {
+                        let mut a = self
+                            .controls
+                            .get(&task.id)
+                            .map(|c| {
+                                let mut a = c.analysis.clone();
+                                if c.rate_wait
+                                    && matches!(
+                                        task.status,
+                                        TaskStatus::Downloading | TaskStatus::Probing
+                                    )
+                                    && !c.waiting()
+                                {
+                                    a.reason = "等候同站請求頻率額度".into();
+                                }
+                                a
+                            })
+                            .unwrap_or_default();
+                        let wait = |&(at, d): &(Instant, Duration)| {
+                            d.saturating_sub(at.elapsed()).as_millis().div_ceil(1000) as u64
+                        };
+                        if matches!(task.status, TaskStatus::Downloading | TaskStatus::Probing) {
+                            a.wait_seconds = self
+                                .cooldowns
+                                .get(&adaptive::site_key(task))
+                                .map_or(0, wait)
+                                .max(
+                                    self.controls
+                                        .get(&task.id)
+                                        .and_then(|c| c.wait.as_ref())
+                                        .map_or(0, wait),
+                                );
+                            if a.wait_seconds > 0 {
+                                a.reason = format!("暫停新請求，等待 {} 秒", a.wait_seconds);
+                            }
+                        } else {
+                            a.stalled = false;
+                        }
+                        a.policy = self.site_description(task);
+                        a.requests = task.traffic.requests;
+                        a.received = task.traffic.received;
+                        a.duplicate = task.traffic.duplicate;
+                        a.confirm_restart = task.confirmation;
+                        a.retained = task.retained;
+                        a
+                    },
                     id: task.id,
                     original_url: task.original_url.clone(),
                     effective_url: task.effective_url.clone(),
@@ -2875,10 +3222,13 @@ impl Engine {
         for job in self
             .active
             .values()
-            .filter(|job| job.kind == JobKind::Segment)
+            .filter(|job| matches!(job.kind, JobKind::Segment | JobKind::Single))
         {
             if let Some(task) = tasks.iter_mut().find(|task| task.id == job.task_id) {
                 for seg in &mut task.segments {
+                    if job.kind == JobKind::Single {
+                        seg.downloaded = job.initial_payload_bytes;
+                    }
                     if job.batch.contains(&seg.index) {
                         seg.downloaded = 0;
                     }
@@ -3168,6 +3518,22 @@ fn proxy_configuration_changed(left: &ProxySettings, right: &ProxySettings) -> b
 }
 
 fn sanitize_diagnostic(raw: &str, proxy: &ProxySettings) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if [
+        "cookie",
+        "authorization",
+        "://",
+        "password",
+        "token",
+        "signature",
+        "?",
+        "curl:",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+    {
+        return "詳細內容已隱藏，請參閱下載分析中的回應狀態及錯誤代碼".into();
+    }
     let mut text = raw.to_owned();
     if !proxy.username.is_empty() {
         text = text.replace(&proxy.username, "<proxy-user>");
@@ -3330,11 +3696,24 @@ fn reconcile_task(task: &mut DownloadTask) -> Result<(), TaskError> {
                 ));
             }
         }
-    } else if let Some(segment) = task.segments.first_mut() {
+    } else if let Some(segment) = task.segments.first() {
         let path = work.join("payload.part");
-        segment.downloaded = fs::metadata(path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let accepted = segment.downloaded;
+        let length = fs::metadata(&path).map_or(0, |m| m.len());
+        if length > accepted && task.mode != DownloadMode::Legacy {
+            let headers = fs::read_to_string(work.join("headers-single.txt")).unwrap_or_default();
+            if !payload_matches(task, accepted, &headers) {
+                task.confirmation = true;
+                return Err(task_error(
+                    ErrorKind::SourceChanged,
+                    "未能核對中斷時的來源",
+                    "保留原有部分檔",
+                    "確認是否從頭下載",
+                ));
+            }
+        }
+        let segment = &mut task.segments[0];
+        segment.downloaded = length;
         let expected = segment.end.saturating_sub(segment.start).saturating_add(1);
         if task
             .total_size
@@ -3359,23 +3738,11 @@ mod tests {
     fn smart_layout_handles_every_size_boundary() {
         const M: u64 = 1 << 20;
         let ranges = |size| initial_ranges(size, RangeSupport::Supported, DownloadMode::Smart, 1);
-        for (threshold, chunk) in [(4, 1), (32, 2), (256, 4), (1024, 8), (10240, 16)] {
-            for size in [threshold * M - 1, threshold * M, threshold * M + 1] {
-                let layout = ranges(size);
-                assert_eq!(layout[0].0, 0);
-                assert_eq!(layout.last().unwrap().1, size - 1);
-                assert!(layout.windows(2).all(|pair| pair[0].1 + 1 == pair[1].0));
-                let expected = if size >= threshold * M {
-                    chunk * M
-                } else if threshold == 4 {
-                    size
-                } else {
-                    chunk * M / 2
-                };
-                assert_eq!(layout[0].1 + 1, expected);
+        for size in [4, 32, 256, 1024, 10240] {
+            for n in [size * M - 1, size * M, size * M + 1] {
+                assert_eq!(ranges(n), vec![(0, n - 1)]);
             }
         }
-        assert_eq!(ranges(1024 * M).len(), 128);
         assert_eq!(ranges(0).len(), 1);
         assert_eq!(ranges(u64::MAX).last().unwrap().1, u64::MAX - 1);
     }

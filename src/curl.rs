@@ -292,7 +292,6 @@ pub struct CurlOutcome {
 fn add_transfer_defaults(spec: &mut CurlCommandSpec) {
     spec.args.extend(
         [
-            "--location",
             "--fail",
             "--show-error",
             "--silent",
@@ -321,7 +320,7 @@ pub fn build_head_probe(
         "--output".into(),
         "NUL".into(),
         "--write-out".into(),
-        "%{json}".into(),
+        "{\"http_code\":%{response_code}}".into(),
         url.into(),
     ]);
     Ok(spec)
@@ -346,7 +345,7 @@ pub fn build_range_probe(
         "--output".into(),
         "NUL".into(),
         "--write-out".into(),
-        "%{json}".into(),
+        "{\"http_code\":%{response_code}}".into(),
         url.into(),
     ]);
     Ok(spec)
@@ -384,7 +383,9 @@ pub fn build_single_transfer(
     if existing > 0 {
         spec.args.extend(["--continue-at".into(), "-".into()]);
     }
-    add_if_range(&mut spec, if_range)?;
+    if existing > 0 {
+        add_if_range(&mut spec, if_range)?;
+    }
     spec.args.push(url.into());
     Ok(spec)
 }
@@ -452,7 +453,7 @@ pub fn parallel_segments(
             segment.start,
             segment.end,
             0,
-            task.etag.as_deref().or(task.last_modified.as_deref()),
+            task.validator(),
             &headers,
         )?;
         if let Some(credentials) = spec.stdin_config {
@@ -502,6 +503,8 @@ pub fn parallel_segments(
         args: vec![
             "--disable".into(),
             "--parallel".into(),
+            // With HTTP/1.1, waiting for multiplexing can serialize the whole
+            // batch. The engine has already admitted every request here.
             "--parallel-immediate".into(),
             "--parallel-max".into(),
             segments.len().to_string().into(),
@@ -589,9 +592,18 @@ pub fn parse_last_http_status(headers: &str) -> Option<u16> {
             if !version.starts_with("HTTP/") {
                 return None;
             }
-            parts.next()?.parse().ok()
+            let status = parts.next()?.parse().ok()?;
+            let tunnel = status == 200
+                && parts
+                    .next()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("connection"))
+                && parts
+                    .next()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("established"));
+            Some((!tunnel).then_some(status))
         })
         .next_back()
+        .flatten()
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
