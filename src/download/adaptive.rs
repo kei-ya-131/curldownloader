@@ -119,8 +119,8 @@ impl Control {
         }
         let previous = self.best_speed;
         if self.best_speed == 0.0
-            || bps >= self.best_speed * 1.10
-            || (concurrent < a.recommended && bps >= self.best_speed / 1.10)
+            || bps * 10.0 >= self.best_speed * 11.0
+            || (concurrent < a.recommended && bps * 11.0 >= self.best_speed * 10.0)
         {
             self.best_speed = bps;
             a.recommended = concurrent;
@@ -434,5 +434,37 @@ impl Engine {
         }
         let share = 1 + free.saturating_sub(ready) * weight(task) / total_weight;
         target.saturating_sub(current).min(share)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gain_boundaries_use_the_smallest_beneficial_target() {
+        for (bps, expected) in [
+            (109.99, 4),
+            (110.0, 5),
+            (124.99, 5),
+            (125.0, 6),
+            (150.0, 6),
+            (150.01, 8),
+        ] {
+            let mut c = Control {
+                target: 4,
+                best_speed: 100.0,
+                ..Default::default()
+            };
+            c.analysis.recommended = 2;
+            c.observe(DownloadMode::Smart, 4, bps);
+            assert_eq!(c.target, expected, "bps={bps}");
+            if bps < 110.0 {
+                c.observe(DownloadMode::Smart, 4, bps);
+                assert_eq!(c.target, 2);
+            } else {
+                c.observe(DownloadMode::Smart, expected, 300.0);
+                assert_eq!(c.target, expected, "no second increase within five seconds");
+            }
+        }
     }
 }

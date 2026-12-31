@@ -1348,3 +1348,35 @@ fn fixed_ranges_need_a_stable_validator() {
         );
     }
 }
+
+#[test]
+fn http_date_retry_after_delays_reconnection() {
+    use std::time::SystemTime;
+    let data = payload(4096);
+    let deadline = Arc::new(Mutex::new(None));
+    let shared = deadline.clone();
+    let server = TestHttpServer::controlled(
+        data,
+        Arc::new(move |s, start, body| {
+            let mut when = shared.lock().unwrap();
+            if let Some(at) = *when {
+                assert!(SystemTime::now() >= at);
+                if headers(s, start, body.len(), data.len()) {
+                    s.write_all(body).unwrap();
+                }
+            } else {
+                let date = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(5));
+                *when = Some(httpdate::parse_http_date(&date).unwrap());
+                write!(s,"HTTP/1.1 503 Unavailable\r\nRetry-After: {date}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        }),
+    );
+    let mut h = EngineHarness::new(1);
+    let id = h.add_and_start(format!("{}/file.bin", server.base_url), 1);
+    let task = h.wait_for(id, TaskStatus::Completed, Duration::from_secs(15));
+    assert_eq!(task.analysis.requests, 3);
+    assert_eq!(
+        sha256_hex(&std::fs::read(task.target_dir.join(task.filename)).unwrap()),
+        sha256_hex(data)
+    );
+}
