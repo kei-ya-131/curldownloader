@@ -1727,6 +1727,16 @@ fn diagnostic_report(t: &TaskSnapshot) -> String {
         a.peak_bps
     )
 }
+fn diagnostic_button(ui: &mut egui::Ui, task: &TaskSnapshot) -> egui::Rect {
+    let response = ui
+        .button("複製診斷資訊")
+        .on_hover_text("只包含狀態及數字，不包含網址、檔名及憑證");
+    if response.clicked() {
+        ui.ctx().copy_text(diagnostic_report(task));
+    }
+    response.rect
+}
+
 fn show_analysis(ui: &mut egui::Ui, task: &TaskSnapshot) {
     let a = &task.analysis;
     let count = |n: usize| {
@@ -1754,13 +1764,8 @@ fn show_analysis(ui: &mut egui::Ui, task: &TaskSnapshot) {
         ui.set_min_width(ui.available_width().min(500.0));
         ui.visuals_mut().override_text_color = Some(ui.visuals().strong_text_color());
         ui.heading("並行下載分析");
-        if ui
-            .button("複製診斷資訊")
-            .on_hover_text("只包含狀態及數字，不包含網址、檔名及憑證")
-            .clicked()
-        {
-            ui.ctx().copy_text(diagnostic_report(task));
-        }
+        ui.label(&a.policy);
+        diagnostic_button(ui, task);
         let status = |v: Option<u16>| v.map_or_else(|| "—".into(), |n| n.to_string());
         ui.label(format!(
             "已發出 {} 次請求　來源 {}　Proxy {}　curl {}",
@@ -2715,7 +2720,32 @@ mod tests {
         t.analysis.reason = "Authorization: SECRET".into();
         t.proxy.username = "SECRET".into();
         t.analysis.source_status = Some(429);
-        let report = diagnostic_report(&t);
+        let context = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        let _ = context.run_ui(Default::default(), |ui| rect = diagnostic_button(ui, &t));
+        let pos = rect.center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let input = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(pos), click(true), click(false)],
+            ..Default::default()
+        };
+        let output = context.run_ui(input, |ui| {
+            diagnostic_button(ui, &t);
+        });
+        let report = output
+            .platform_output
+            .commands
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .expect("copy button emitted a clipboard command");
         assert!(report.contains("429"));
         assert!(!report.contains("SECRET"));
     }

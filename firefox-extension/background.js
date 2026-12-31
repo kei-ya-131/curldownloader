@@ -1184,7 +1184,14 @@
     if (message.type === 'resolve-file-conflict') return sendTaskAction(message);
     if (message.type === 'get-defaults') {
       try {
-        const response = await sendNativeWithRetry({ type: 'get_defaults', ...(message.site ? { site: message.site } : {}), ...startupFields(Boolean(message.autoStart), message.startIntentUnixMs) });
+        const context = pendingDownloads.get(message.downloadId)?.requestContext;
+        let site = message.site;
+        let destination;
+        try {
+          if (context?.initialUrl) site = new URL(context.initialUrl).hostname;
+          if (context?.finalUrl) destination = new URL(context.finalUrl).hostname;
+        } catch (_error) { /* use available hosts only */ }
+        const response = await sendNativeWithRetry({ type: 'get_defaults', ...(site ? { site } : {}), ...(destination ? { destination } : {}), ...startupFields(Boolean(message.autoStart), message.startIntentUnixMs) });
         return response && response.type === 'defaults'
           ? { ok: true, targetDir: response.target_dir || '', ...(response.site_rule ? { siteRule: response.site_rule } : {}) }
           : { ok: false, error: '無法讀取 Curl Downloader 預設目錄。' };

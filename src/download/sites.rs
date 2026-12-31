@@ -7,11 +7,17 @@ pub(super) struct Window {
     starts: VecDeque<Instant>,
     successes: usize,
     pub(super) stable_lanes: usize,
+    last_stall: Option<Instant>,
     since: Option<Instant>,
     pub(super) restricted: bool,
 }
 
 impl Window {
+    pub(super) fn reconnecting(&self) -> bool {
+        self.last_stall
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+    }
+
     pub(super) fn available(&mut self, now: Instant, manual: Option<u16>) -> usize {
         while self
             .starts
@@ -34,12 +40,27 @@ impl Window {
         } else {
             (1usize << (self.successes / 8).min(stable / 4).min(8)).max(self.stable_lanes)
         };
-        let rate = if self.restricted { 1 } else { 2 * factor };
+        let rate = if self.restricted || self.reconnecting() {
+            1
+        } else {
+            2 * factor
+        };
         let minute = if self.restricted { 15 } else { 30 * factor };
         rate.min(manual.map_or(usize::MAX, usize::from))
             .saturating_sub(second)
             .min(minute.saturating_sub(self.starts.len()))
     }
+    pub(super) fn manual_available(&mut self, limit: u16) -> usize {
+        while self
+            .starts
+            .front()
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(1050))
+        {
+            self.starts.pop_front();
+        }
+        usize::from(limit).saturating_sub(self.starts.len())
+    }
+
     pub(super) fn rate(&self) -> usize {
         self.starts
             .iter()
@@ -160,6 +181,10 @@ impl Engine {
                 if entry.1.elapsed() >= Duration::from_secs(30) {
                     self.controls.entry(t.id).or_default().analysis.stalled = true;
                     if entry.1.elapsed() >= Duration::from_secs(60) {
+                        self.windows
+                            .entry(adaptive::site_key(t))
+                            .or_default()
+                            .last_stall = Some(Instant::now());
                         job.timeout = true
                     }
                 }
@@ -221,12 +246,45 @@ fn cap(r: SiteRule) -> u16 {
     }
 }
 
-pub(super) fn destination_limit(
+pub(super) fn combine(first: Option<SiteRule>, last: Option<SiteRule>) -> Option<SiteRule> {
+    let mut rule = first.or(last)?;
+    if let Some(other) = last {
+        if cap(other) < cap(rule) {
+            rule.mode = if cap(other) == 1 {
+                DownloadMode::Single
+            } else if other.mode == DownloadMode::Fixed && rule.mode == DownloadMode::Fixed {
+                DownloadMode::Fixed
+            } else {
+                DownloadMode::Capped
+            };
+            rule.limit = cap(other);
+        }
+        rule.per_second = rule.per_second.into_iter().chain(other.per_second).min();
+    }
+    if rule.mode == DownloadMode::Single {
+        rule.limit = 1;
+    }
+    Some(rule)
+}
+
+pub(super) fn limits(
     rules: &SiteRules,
     t: &DownloadTask,
     context: Option<&RequestContext>,
-) -> u16 {
-    applicable(rules, t, context)[1].map_or(u16::MAX, cap)
+) -> (usize, Option<u16>) {
+    let [original, destination] = applicable(rules, t, context);
+    let combined = combine(original, destination);
+    // A one-off choice replaces the initial preference. On a redirect
+    // with rules at both ends the stricter ceiling still applies.
+    let limit = if t.explicit_mode && destination.is_none() {
+        None
+    } else {
+        combined.map(cap)
+    };
+    (
+        limit.map_or(usize::MAX, usize::from),
+        combined.and_then(|r| r.per_second),
+    )
 }
 
 pub(super) fn inherit(rules: &SiteRules, t: &mut DownloadTask, context: Option<&RequestContext>) {
@@ -234,19 +292,9 @@ pub(super) fn inherit(rules: &SiteRules, t: &mut DownloadTask, context: Option<&
         return;
     }
     let [first, last] = applicable(rules, t, context);
-    if let Some(rule) = first.or(last) {
+    if let Some(rule) = combine(first, last) {
         t.mode = rule.mode;
         t.requested_segments = rule.limit;
-        if let Some(other) = last
-            && cap(other) < cap(rule)
-        {
-            t.mode = if cap(other) == 1 {
-                DownloadMode::Single
-            } else {
-                DownloadMode::Capped
-            };
-            t.requested_segments = cap(other);
-        }
     } else if t.origin == TaskOrigin::Gui {
         t.mode = DownloadMode::Smart;
     }
@@ -254,18 +302,55 @@ pub(super) fn inherit(rules: &SiteRules, t: &mut DownloadTask, context: Option<&
 
 impl Engine {
     pub(super) fn site_limits(&self, t: &DownloadTask) -> (usize, Option<u16>) {
-        let [original, destination] = applicable(&self.rules, t, self.runtime_contexts.get(&t.id));
-        let rate = [original, destination]
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r.per_second)
-            .min();
-        let limit = if t.explicit_mode {
-            destination.map(cap)
+        limits(&self.rules, t, self.runtime_contexts.get(&t.id))
+    }
+    pub(super) fn manual_rates(&self, t: &DownloadTask) -> Vec<(String, u16)> {
+        let entry = self
+            .runtime_contexts
+            .get(&t.id)
+            .map_or(t.original_url.as_str(), RequestContext::initial_url);
+        let current = t.effective_url.as_deref().unwrap_or(&t.original_url);
+        let mut result = Vec::new();
+        for url in [entry, current] {
+            if let Some(host) = domain_for(url)
+                && let Some(n) = self
+                    .rules
+                    .get(host.trim_end_matches('.'))
+                    .and_then(|r| r.per_second)
+            {
+                let pair = (format!("domain:{}", host.trim_end_matches('.')), n);
+                if !result.contains(&pair) {
+                    result.push(pair);
+                }
+            }
+        }
+        result
+    }
+    pub(super) fn site_description(&self, t: &DownloadTask) -> String {
+        let [first, last] = applicable(&self.rules, t, self.runtime_contexts.get(&t.id));
+        let source = if last.is_some() && first.is_some() {
+            "原站及下載站取較嚴限制"
+        } else if last.is_some() {
+            "下載站規則"
+        } else if t.explicit_mode {
+            "本次指定"
+        } else if first.is_some() {
+            "網站規則"
         } else {
-            [original, destination].into_iter().flatten().map(cap).min()
+            "預設模式"
         };
-        (limit.map_or(usize::MAX, usize::from), rate)
+        let (limit, rate) = self.site_limits(t);
+        let cap = self
+            .controls
+            .get(&t.id)
+            .map_or(limit, |c| limit.min(c.limit(t)));
+        let cap = if t.actual_segments <= 1 {
+            1
+        } else {
+            cap.min(self.transfer_budget())
+        };
+        let rate = rate.map_or_else(|| "自動調節頻率".to_owned(), |n| format!("每秒上限 {n} 次"));
+        format!("{source}　目前上限 {cap} 路　{rate}")
     }
 
     pub(super) fn set_rule(&mut self, host: &str, rule: Option<SiteRule>) -> Result<(), String> {

@@ -45,9 +45,7 @@ impl Engine {
                 continue;
             };
             let Some(size) = t.total_size else { continue };
-            if super::sites::destination_limit(&self.rules, t, self.runtime_contexts.get(&t.id))
-                == 1
-            {
+            if super::sites::limits(&self.rules, t, self.runtime_contexts.get(&t.id)).0 == 1 {
                 continue;
             }
             let c = self.controls.entry(t.id).or_default();

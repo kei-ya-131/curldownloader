@@ -179,7 +179,7 @@
     try {
       let site;
       try { site = new URL(pending.download.url).hostname; } catch (_error) { /* no applicable host */ }
-      const response = await browser.runtime.sendMessage({ type: 'get-defaults', ...(site ? { site } : {}), autoStart: Boolean(manual), startIntentUnixMs: manual ? Date.now() : undefined });
+      const response = await browser.runtime.sendMessage({ type: 'get-defaults', downloadId, ...(site ? { site } : {}), autoStart: Boolean(manual), startIntentUnixMs: manual ? Date.now() : undefined });
       if (response && response.ok) {
         retryButton.hidden = true;
         return response;

@@ -282,6 +282,7 @@ fn cancel_during_segment_merge_is_handled_by_the_engine_while_worker_runs() {
         dir.clone(),
     );
     task.status = TaskStatus::Paused;
+    task.etag = Some("\"v1\"".into());
     task.total_size = Some(part_len * 2);
     task.range_support = RangeSupport::Supported;
     task.requested_segments = 2;
@@ -362,6 +363,7 @@ fn successful_background_merge_replaces_only_the_approved_target_version() {
     task.range_support = RangeSupport::Supported;
     task.requested_segments = 2;
     task.actual_segments = 2;
+    task.etag = Some("\"v1\"".into());
     task.segments = vec![segment(0, 0, 3, 4), segment(1, 4, 7, 4)];
     task.pending_target_fingerprint = storage::target_fingerprint_with_digest(&target).unwrap();
     task.overwrite_approval = Some(FileDecision::Overwrite);
@@ -414,6 +416,7 @@ fn target_changed_during_merge_returns_to_overwrite_decision() {
         dir.clone(),
     );
     task.status = TaskStatus::Paused;
+    task.etag = Some("\"v1\"".into());
     task.total_size = Some(part_len * 2);
     task.range_support = RangeSupport::Supported;
     task.requested_segments = 2;

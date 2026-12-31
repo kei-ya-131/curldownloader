@@ -584,21 +584,22 @@ fn interrupted_transfer_stops_after_eight_retries() {
 
 #[test]
 fn old_smart_ranges_merge_only_empty_neighbors() {
-    resume_range_fixture(true)
+    resume_range_fixture(true, 111);
+    resume_range_fixture(true, 257);
 }
 
 #[test]
 fn resume_more_than_255_ranges_without_fetching_the_prefix() {
-    resume_range_fixture(false)
+    resume_range_fixture(false, 257)
 }
 
-fn resume_range_fixture(smart: bool) {
+fn resume_range_fixture(smart: bool, count: u32) {
     use curl_downloader::{
         download::split_ranges,
         model::{RangeSupport, SegmentState},
         storage,
     };
-    let data = payload(257 * 16384);
+    let data = payload(count as usize * 16384);
     let counts = Arc::new(Traffic::default());
     let server = counts.serve(data, false);
     let mut h = EngineHarness::new(2);
@@ -615,9 +616,9 @@ fn resume_range_fixture(smart: bool) {
     t.requested_segments = 12;
     t.range_support = RangeSupport::Supported;
     t.total_size = Some(data.len() as u64);
-    t.actual_segments = 257;
+    t.actual_segments = count;
     t.etag = Some("v1".into());
-    t.segments = split_ranges(data.len() as u64, 257)
+    t.segments = split_ranges(data.len() as u64, count)
         .into_iter()
         .enumerate()
         .map(|(n, (start, end))| SegmentState {
@@ -1066,6 +1067,7 @@ fn website_rules_survive_history_clear_and_allow_one_off_override() {
     h.engine
         .commands
         .send(EngineCommand::LookupSite {
+            destination: None,
             host: "127.0.0.1".into(),
             response: tx,
         })
@@ -1237,4 +1239,112 @@ fn restart_requires_consent_and_keeps_original_until_replacement_finishes() {
         sha256_hex(data)
     );
     assert!(!root.exists());
+}
+
+#[test]
+fn cross_site_redirect_keeps_stricter_domain_limits_and_shares_cdn() {
+    use curl_downloader::model::SiteRule;
+    use std::io::{BufRead, BufReader};
+    let data = payload(1024 * 128);
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let seen = times.clone();
+    let cdn = TestHttpServer::controlled(
+        data,
+        Arc::new(move |s, start, body| {
+            seen.lock().unwrap().push(Instant::now());
+            if headers(s, start, body.len(), data.len()) {
+                let _ = s.write_all(body);
+            }
+        }),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let endpoint = format!("{}/file.bin", cdn.base_url);
+    let worker = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+            }
+            write!(stream,"HTTP/1.1 302 Found\r\nLocation: {endpoint}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        }
+    });
+    let mut h = EngineHarness::new(4);
+    for (host, limit, rate) in [("localhost", 8, 2), ("127.0.0.1", 2, 1)] {
+        let (response, rx) = std::sync::mpsc::channel();
+        let rule = SiteRule {
+            mode: DownloadMode::Fixed,
+            limit,
+            per_second: Some(rate),
+        };
+        h.engine
+            .commands
+            .send(EngineCommand::SetSiteRule {
+                host: host.into(),
+                rule: Some(rule),
+                response,
+            })
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    }
+    let files = h.add_batch(&[format!("{origin}/one"), format!("{origin}/two")]);
+    for t in &files {
+        h.engine
+            .commands
+            .send(EngineCommand::UpdateDraft {
+                id: t.id,
+                url: t.original_url.clone(),
+                filename: format!("test-{}.bin", t.id),
+                target_dir: t.target_dir.clone(),
+                requested_segments: 8,
+                proxy: Default::default(),
+            })
+            .unwrap();
+        h.start(t.id);
+    }
+    for t in files {
+        let done = h.wait_for(t.id, TaskStatus::Completed, Duration::from_secs(25));
+        assert_eq!(done.analysis.requests, 4);
+        assert_eq!(done.actual_segments, 2);
+        assert_eq!(
+            sha256_hex(&std::fs::read(done.target_dir.join(done.filename)).unwrap()),
+            sha256_hex(data)
+        );
+    }
+    worker.join().unwrap();
+    let times = times.lock().unwrap();
+    assert_eq!(times.len(), 4);
+    assert!(
+        times
+            .windows(2)
+            .all(|v| v[1] - v[0] >= Duration::from_secs(1))
+    );
+}
+
+#[test]
+fn fixed_ranges_need_a_stable_validator() {
+    let data = payload(2 * MIB);
+    for etag in ["", r#"W/"unstable""#] {
+        let server = TestHttpServer::start(vec![support::Route {
+            path: "/file.bin",
+            body: data,
+            ranges: true,
+            etag,
+            filename: "file.bin",
+            required_headers: vec![],
+        }]);
+        let mut h = EngineHarness::new(2);
+        let id = h.add_batch(&[format!("{}/file.bin", server.base_url)])[0].id;
+        set_mode(&h, id, DownloadMode::Fixed, 4);
+        h.start(id);
+        let done = h.wait_for(id, TaskStatus::Completed, Duration::from_secs(12));
+        assert_eq!(done.actual_segments, 1);
+        assert_eq!(done.analysis.requests, 2);
+        assert_eq!(
+            sha256_hex(&std::fs::read(done.target_dir.join(done.filename)).unwrap()),
+            sha256_hex(data)
+        );
+    }
 }

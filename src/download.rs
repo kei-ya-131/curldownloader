@@ -710,9 +710,17 @@ impl Engine {
             EngineCommand::GetSites { response } => {
                 let _ = response.send((self.rules.clone(), self.history_rows()));
             }
-            EngineCommand::LookupSite { host, response } => {
-                let _ = response
-                    .send(sites::host_key(&host).and_then(|key| self.rules.get(&key).copied()));
+            EngineCommand::LookupSite {
+                host,
+                destination,
+                response,
+            } => {
+                let lookup =
+                    |name: &str| sites::host_key(name).and_then(|k| self.rules.get(&k).copied());
+                let _ = response.send(sites::combine(
+                    lookup(&host),
+                    destination.as_deref().and_then(lookup),
+                ));
             }
             EngineCommand::ClearHistory => self.clear_history(),
             EngineCommand::StartAll => {
@@ -1533,11 +1541,33 @@ impl Engine {
             );
             return;
         }
+        if !recovery::reliable(task)
+            && !task.segments.is_empty()
+            && (task.actual_segments > 1 || task.segments.iter().any(|s| s.downloaded > 0))
+        {
+            if task.segments.iter().any(|s| s.downloaded > 0) {
+                self.fail_task(
+                    id,
+                    task_error(
+                        ErrorKind::SourceChanged,
+                        "無法核對部分檔版本",
+                        "來源沒有可靠版本標記，已保留進度",
+                        "確認是否從頭下載",
+                    ),
+                );
+                return;
+            }
+            task.segments.clear();
+        }
         if task.segments.is_empty() {
             let total = task.total_size.unwrap_or(0);
             let ranges = initial_ranges(
                 total,
-                task.range_support,
+                if recovery::reliable(task) {
+                    task.range_support
+                } else {
+                    RangeSupport::Unsupported
+                },
                 task.mode,
                 task.requested_segments,
             );
@@ -1645,11 +1675,16 @@ impl Engine {
                     s.downloaded < s.end - s.start + 1 && !self.segment_has_active(id, s.index)
                 });
             let manual = self.site_limits(task).1;
+            let domains = self.manual_rates(task);
             let allowed = self
                 .windows
                 .entry(key.clone())
                 .or_default()
                 .available(Instant::now(), manual);
+            let allowed = domains.iter().fold(allowed, |free, (domain, n)| {
+                let w = self.windows.entry(domain.clone()).or_default();
+                free.min(w.manual_available(*n))
+            });
             let free = capacity.min(allowed);
             self.controls.entry(id).or_default().rate_wait = allowed == 0;
             if free == 0 {
@@ -1668,6 +1703,9 @@ impl Engine {
             slots = slots.saturating_sub(used);
             if used > 0 {
                 self.windows.entry(key).or_default().admit(used);
+                for (domain, _) in domains {
+                    self.windows.entry(domain).or_default().admit(used);
+                }
                 let active = self.in_flight(id);
                 let c = self.controls.entry(id).or_default();
                 c.dispatched = active;
@@ -1758,6 +1796,21 @@ impl Engine {
             };
             (JobKind::Segment, Some(segment.index))
         };
+        if kind == JobKind::Single
+            && !recovery::reliable(&task)
+            && task.segments.iter().any(|s| s.downloaded > 0)
+        {
+            self.fail_task(
+                id,
+                task_error(
+                    ErrorKind::SourceChanged,
+                    "無法核對部分檔版本",
+                    "來源沒有可靠版本標記，已保留進度",
+                    "確認是否從頭下載",
+                ),
+            );
+            return 0;
+        }
         let result = self.spawn_job(&task, work, kind, segment);
         if let Err(error) = result {
             let diagnostic = error.to_string();
@@ -1881,7 +1934,7 @@ impl Engine {
                     task.effective_url.as_deref().unwrap_or(&task.original_url),
                     &output,
                     existing,
-                    task.etag.as_deref().or(task.last_modified.as_deref()),
+                    task.validator(),
                     &header_path,
                 )
                 .map_err(io::Error::other)?;
@@ -1915,7 +1968,7 @@ impl Engine {
                     segment_state.start,
                     segment_state.end,
                     existing,
-                    task.etag.as_deref().or(task.last_modified.as_deref()),
+                    task.validator(),
                     &header_path,
                 )
                 .map_err(io::Error::other)?;
@@ -3102,6 +3155,7 @@ impl Engine {
                         } else {
                             a.stalled = false;
                         }
+                        a.policy = self.site_description(task);
                         a.requests = task.traffic.requests;
                         a.received = task.traffic.received;
                         a.duplicate = task.traffic.duplicate;

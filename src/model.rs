@@ -327,6 +327,17 @@ pub struct DownloadTask {
 }
 
 impl DownloadTask {
+    pub(crate) fn validator(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|v| !v.trim().is_empty() && !v.starts_with("W/"))
+            .or_else(|| {
+                self.last_modified
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+            })
+    }
+
     pub fn new(id: TaskId, url: &str, filename: String, target_dir: PathBuf) -> Self {
         Self::new_with_origin(id, url, filename, target_dir, TaskOrigin::Gui)
     }
@@ -460,6 +471,7 @@ impl TrafficTotals {
 
 #[derive(Clone, Debug, Default)]
 pub struct DownloadAnalysis {
+    pub policy: String,
     pub requests: u64,
     pub received: u64,
     pub duplicate: u64,
@@ -543,6 +555,7 @@ pub enum EngineCommand {
     },
     LookupSite {
         host: String,
+        destination: Option<String>,
         response: Sender<Option<SiteRule>>,
     },
     Add(NewTask),

@@ -453,7 +453,7 @@ pub fn parallel_segments(
             segment.start,
             segment.end,
             0,
-            task.etag.as_deref().or(task.last_modified.as_deref()),
+            task.validator(),
             &headers,
         )?;
         if let Some(credentials) = spec.stdin_config {

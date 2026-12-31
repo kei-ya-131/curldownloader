@@ -318,18 +318,17 @@ impl Engine {
     }
 }
 
-pub(super) fn site_key(task: &DownloadTask) -> String {
+fn origin(task: &DownloadTask) -> String {
     let url = task.effective_url.as_deref().unwrap_or(&task.original_url);
-    let origin = url::Url::parse(url)
+    url::Url::parse(url)
         .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default();
-    curl::sha256_hex(origin.as_bytes())
+        .unwrap_or_default()
+}
+pub(super) fn site_key(task: &DownloadTask) -> String {
+    curl::sha256_hex(origin(task).as_bytes())
 }
 pub(super) fn route_key(task: &DownloadTask) -> String {
-    let url = task.effective_url.as_deref().unwrap_or(&task.original_url);
-    let origin = url::Url::parse(url)
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_default();
+    let origin = origin(task);
     let proxy = &task.proxy;
     let route = if proxy.enabled {
         format!(
@@ -423,6 +422,9 @@ impl Engine {
         }
         if let Some(cap) = observed_cap {
             capacity = capacity.min(cap);
+        }
+        if self.windows.get(&key).is_some_and(|w| w.reconnecting()) {
+            capacity = 1;
         }
         let free = capacity
             .saturating_sub(used)

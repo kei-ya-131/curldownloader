@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn reliable(task: &DownloadTask) -> bool {
-    task.etag.as_deref().is_some_and(|t| !t.starts_with("W/")) || task.last_modified.is_some()
+    task.validator().is_some()
 }
 
 impl Engine {

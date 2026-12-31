@@ -162,6 +162,8 @@ pub enum IpcRequest {
         request_id: String,
         #[serde(default)]
         site: Option<String>,
+        #[serde(default)]
+        destination: Option<String>,
     },
     PickFolder {
         request_id: String,
@@ -788,11 +790,19 @@ fn dispatch_request(
             request_id,
             ok: true,
         },
-        IpcRequest::GetDefaults { request_id, site } => IpcResponse::Defaults {
+        IpcRequest::GetDefaults {
+            request_id,
+            site,
+            destination,
+        } => IpcResponse::Defaults {
             site_rule: site.and_then(|host| {
                 let (response, rx) = std::sync::mpsc::channel();
                 commands
-                    .send(EngineCommand::LookupSite { host, response })
+                    .send(EngineCommand::LookupSite {
+                        host,
+                        destination,
+                        response,
+                    })
                     .ok()?;
                 rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
             }),
