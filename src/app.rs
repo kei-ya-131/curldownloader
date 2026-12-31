@@ -1,3 +1,4 @@
+mod websites;
 pub use crate::window_control::focus_existing_main_window;
 use crate::{
     controller::{self, AppEvent, ControllerCommand, ControllerHandle, LifecycleState},
@@ -305,6 +306,7 @@ pub struct CurlDownloaderApp {
     ipc_default_dir: Arc<Mutex<PathBuf>>,
     start_minimized: bool,
     hidden_to_tray: bool,
+    websites: websites::Manager,
     inspector_tab: InspectorTab,
     expanded_url: Option<ExpandedUrlKey>,
     ipc_thread: Option<JoinHandle<()>>,
@@ -432,6 +434,7 @@ impl CurlDownloaderApp {
             ipc_default_dir,
             start_minimized,
             hidden_to_tray: start_minimized,
+            websites: Default::default(),
             inspector_tab: InspectorTab::Overview,
             expanded_url: None,
             ipc_thread,
@@ -775,11 +778,11 @@ impl CurlDownloaderApp {
                         }
                     }
                     if ui
-                        .button("清除測速歷史")
-                        .on_hover_text("移除最近七日的網站測速紀錄，保留下載進度")
+                        .button("網站管理")
+                        .on_hover_text("管理下載規則、測速及限流歷史")
                         .clicked()
                     {
-                        let _ = self.engine_commands.send(EngineCommand::ClearSpeedHistory);
+                        self.websites.open(&self.engine_commands);
                     }
                     if ui
                         .button("清除已完成")
@@ -1106,6 +1109,7 @@ impl CurlDownloaderApp {
                             DownloadMode::Smart,
                             DownloadMode::Capped,
                             DownloadMode::Fixed,
+                            DownloadMode::Single,
                         ] {
                             ui.selectable_value(&mut draft.mode, mode, mode.label());
                         }
@@ -1115,7 +1119,7 @@ impl CurlDownloaderApp {
                             "沿用舊版 {} 段，切換模式會保留現有進度。",
                             draft.segments
                         ));
-                    } else if draft.mode != DownloadMode::Smart {
+                    } else if matches!(draft.mode, DownloadMode::Capped | DownloadMode::Fixed) {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(if draft.mode == DownloadMode::Fixed {
                                 "並行目標"
@@ -1222,6 +1226,14 @@ impl CurlDownloaderApp {
                         let mut pending_last_dir = None;
                         let mut pending_password = None;
                         let mut pending_error = None;
+                        if task.analysis.confirm_restart && !matches!(task.status,TaskStatus::Completed|TaskStatus::Cancelled){
+                            card_frame(ui).show(ui, |ui|{
+                                ui.heading("需要確認來源");
+                                ui.label(format!("已保留 {}，從頭下載需重新接收 {}。保留舊資料直至替代下載成功。",format_bytes(task.downloaded+task.analysis.retained),task.total_size.map_or_else(||"大小未知".into(),format_bytes)));
+                                if ui.button("確認從頭下載").clicked(){let _=self.engine_commands.send(EngineCommand::ConfirmRestart(task.id));}
+                                if ui.button("保留進度，暫不重抓").clicked(){let _=self.engine_commands.send(EngineCommand::Pause(task.id));}
+                            });
+                        }
                         if task.status == TaskStatus::NeedsFirefoxAuthorization {
                             ui.add_space(12.0);
                             card_frame(ui).show(ui, |ui| {
@@ -1406,6 +1418,7 @@ impl eframe::App for CurlDownloaderApp {
         self.show_top_bar(ui);
         self.show_queue(ui);
         self.show_inspector(ui);
+        self.websites.show(&ctx, &self.engine_commands);
     }
 }
 
@@ -1681,6 +1694,39 @@ fn show_proxy_card(
     }
 }
 
+// Only fixed identifiers and numbers may enter this report. Even apparently
+// benign filenames, response text and redirect paths can contain credentials.
+fn diagnostic_report(t: &TaskSnapshot) -> String {
+    let a = &t.analysis;
+    format!(
+        "Curl Downloader {} | {:?} | {:?} | {:?}\n{} (設定 {}) | 分段 {} | 目前 {} | 建議 {} | 已驗證 {}\n請求 {} | 來源 {:?} | Proxy {:?} | curl {:?} | 重試 {} | 尚餘 {} 秒 | 停滯 {}\n有效 {} B | 實收 {} B | 重複 {} B | 另保留 {} B | 總大小 {:?} B\n單線 {:?} B/s | 目前 {:.0} B/s | 最高 {:.0} B/s",
+        env!("CARGO_PKG_VERSION"),
+        t.status,
+        t.authorization,
+        t.range_support,
+        t.mode.label(),
+        t.requested_segments,
+        t.actual_segments,
+        t.segments.iter().filter(|s| s.active).count(),
+        a.recommended,
+        a.verified,
+        a.requests,
+        a.source_status,
+        a.proxy_status,
+        a.curl_code,
+        a.retries,
+        a.wait_seconds,
+        a.stalled,
+        t.downloaded,
+        a.received,
+        a.duplicate,
+        a.retained,
+        t.total_size,
+        a.single_bps,
+        t.current_bps,
+        a.peak_bps
+    )
+}
 fn show_analysis(ui: &mut egui::Ui, task: &TaskSnapshot) {
     let a = &task.analysis;
     let count = |n: usize| {
@@ -1708,6 +1754,42 @@ fn show_analysis(ui: &mut egui::Ui, task: &TaskSnapshot) {
         ui.set_min_width(ui.available_width().min(500.0));
         ui.visuals_mut().override_text_color = Some(ui.visuals().strong_text_color());
         ui.heading("並行下載分析");
+        if ui
+            .button("複製診斷資訊")
+            .on_hover_text("只包含狀態及數字，不包含網址、檔名及憑證")
+            .clicked()
+        {
+            ui.ctx().copy_text(diagnostic_report(task));
+        }
+        let status = |v: Option<u16>| v.map_or_else(|| "—".into(), |n| n.to_string());
+        ui.label(format!(
+            "已發出 {} 次請求　來源 {}　Proxy {}　curl {}",
+            a.requests,
+            status(a.source_status),
+            status(a.proxy_status),
+            a.curl_code.map_or_else(|| "—".into(), |n| n.to_string())
+        ));
+        ui.label(format!(
+            "實收 {}　有效 {}　重複 {}　另保留 {}",
+            format_bytes(a.received),
+            format_bytes(task.downloaded),
+            format_bytes(a.duplicate),
+            format_bytes(a.retained)
+        ));
+        ui.label(format!(
+            "重試 {} 次　{}",
+            a.retries,
+            if a.stalled {
+                "傳輸停滯，等候重新連線".into()
+            } else if a.wait_seconds > 0 {
+                format!("最快 {} 秒後重試", a.wait_seconds)
+            } else {
+                String::new()
+            }
+        ));
+        if matches!(task.mode, DownloadMode::Capped | DownloadMode::Fixed) {
+            ui.label(format!("指定 {} 路", task.requested_segments));
+        }
         ui.label(format!(
             "{}  ·  {}  ·  共 {} 段",
             task.mode.label(),
@@ -2624,6 +2706,20 @@ mod tests {
         segment.downloaded = 50;
         assert_eq!(segment_status_label(TaskStatus::Paused, &segment), "已暫停");
     }
+    #[test]
+    fn diagnostic_export_excludes_untrusted_fields() {
+        let mut t = test_snapshot(1, TaskStatus::Paused);
+        t.original_url = "https://example.test/file?signature=SECRET".into();
+        t.effective_url = Some("https://SECRET/".into());
+        t.filename = "SECRET".into();
+        t.analysis.reason = "Authorization: SECRET".into();
+        t.proxy.username = "SECRET".into();
+        t.analysis.source_status = Some(429);
+        let report = diagnostic_report(&t);
+        assert!(report.contains("429"));
+        assert!(!report.contains("SECRET"));
+    }
+
     fn test_snapshot(id: TaskId, status: TaskStatus) -> TaskSnapshot {
         TaskSnapshot {
             id,

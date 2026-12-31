@@ -451,7 +451,14 @@ fn serve_connection(
         }
         let value = value.trim().strip_prefix("bytes=")?;
         let (start, end) = value.split_once('-')?;
-        Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+        Some((
+            start.parse::<usize>().ok()?,
+            if end.is_empty() {
+                route.body.len().saturating_sub(1)
+            } else {
+                end.parse::<usize>().ok()?
+            },
+        ))
     });
     let (status, body, content_range) = if route.ranges {
         if let Some((start, requested_end)) = range {
@@ -617,6 +624,7 @@ impl EngineHarness {
             .commands
             .send(EngineCommand::AddConfigured {
                 task: ConfiguredTask {
+                    inherit_site: false,
                     mode: curl_downloader::model::DownloadMode::Legacy,
                     url,
                     filename,
@@ -684,6 +692,7 @@ impl EngineHarness {
             .commands
             .send(EngineCommand::AddConfiguredWithOrigin {
                 task: ConfiguredTask {
+                    inherit_site: false,
                     mode: curl_downloader::model::DownloadMode::Legacy,
                     url,
                     filename,

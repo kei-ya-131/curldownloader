@@ -99,7 +99,7 @@
     const proxy = form.proxy || {};
     const segments = form.segments === undefined ? 4 : Number(form.segments);
     const downloadMode = form.downloadMode ?? 'smart';
-    if (!['smart', 'capped', 'fixed'].includes(downloadMode)) throw new Error('下載模式無效');
+    if (!['smart', 'capped', 'fixed', 'single'].includes(downloadMode)) throw new Error('下載模式無效');
     if (!Number.isInteger(segments) || segments < 1 || segments > 65535) {
       throw new Error('並行下載數必須是 1 至 65535 的整數');
     }
@@ -110,6 +110,7 @@
       filename: String(form.filename || download.filename || '').trim(),
       target_dir: String(form.targetDir || '').trim(),
       download_mode: downloadMode,
+      ...(form.inheritSite ? { inherit_site: true } : {}),
       requested_segments: segments,
       proxy: {
         enabled: Boolean(proxy.enabled),

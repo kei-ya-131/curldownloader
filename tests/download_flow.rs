@@ -51,6 +51,7 @@ fn repeated_proxy_downloads_preserve_large_firefox_cookies() {
             .commands
             .send(EngineCommand::AddConfiguredWithOrigin {
                 task: ConfiguredTask {
+                    inherit_site: false,
                     mode: curl_downloader::model::DownloadMode::Legacy,
                     url,
                     filename: filename.clone(),
@@ -547,7 +548,10 @@ fn segment_active_time_excludes_pause_and_accumulates_after_resume() {
     let server = support::TestHttpServer::start_slow(&PAUSE_BODY, 100);
     let mut harness = support::EngineHarness::new(2);
     let id = harness.add_and_start(format!("{}/slow.bin", server.base_url), 2);
-    std::thread::sleep(std::time::Duration::from_millis(1_500));
+    harness.wait_for_segment(id, std::time::Duration::from_secs(15), |s| {
+        s.started_unix_ms.is_some() && s.active
+    });
+    std::thread::sleep(std::time::Duration::from_millis(600));
     harness
         .engine
         .commands

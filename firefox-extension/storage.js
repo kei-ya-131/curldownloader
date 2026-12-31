@@ -33,7 +33,7 @@
     const sourceProxy = source.proxy && typeof source.proxy === 'object' ? source.proxy : {};
     return {
       targetDir: typeof source.targetDir === 'string' ? source.targetDir : '',
-      downloadMode: ['fixed', 'capped'].includes(source.downloadMode)
+      downloadMode: ['single', 'fixed', 'capped'].includes(source.downloadMode)
         && cleanSegments(source.segments) === Number(source.segments) ? source.downloadMode : 'smart',
       segments: cleanSegments(source.segments),
       proxy: {
@@ -56,6 +56,11 @@
 
   async function saveDefaults(defaults) {
     const cleaned = cleanDefaults(defaults);
+    if (defaults?.siteOverride) {
+      const current = await loadDefaults();
+      cleaned.downloadMode = current.downloadMode;
+      cleaned.segments = current.segments;
+    }
     if (browserApi && browserApi.storage && browserApi.storage.local) {
       await browserApi.storage.local.set({ curlDownloaderDefaults: cleaned });
     }

@@ -53,10 +53,23 @@ pub fn save_state(path: &Path, state: &PersistedState) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "狀態路徑沒有父目錄"))?;
     fs::create_dir_all(parent)?;
 
-    let temporary = path.with_extension("json.tmp");
-    let backup = path.with_extension("json.bak");
     let mut persisted = state.clone();
     for task in &mut persisted.tasks {
+        if task
+            .effective_url
+            .as_ref()
+            .is_some_and(|u| u != &task.original_url && u.contains('?'))
+        {
+            task.effective_url = None;
+            if !task.segments.is_empty()
+                && !matches!(
+                    task.status,
+                    crate::model::TaskStatus::Completed | crate::model::TaskStatus::Cancelled
+                )
+            {
+                task.recheck = true;
+            }
+        }
         if task.request_context.was_protected
             || task.request_context.encrypted.is_some()
             || matches!(
@@ -85,7 +98,13 @@ pub fn save_state(path: &Path, state: &PersistedState) -> io::Result<()> {
                 .map(crate::request_context::redacted_task_url);
         }
     }
-    let bytes = serde_json::to_vec_pretty(&persisted).map_err(io::Error::other)?;
+    save_json(path, &persisted)
+}
+
+pub(crate) fn save_json(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    let backup = path.with_extension("json.bak");
+    let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     let mut file = fs::File::create(&temporary)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
@@ -122,7 +141,12 @@ pub fn quarantine_corrupt(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn task_work_dir(task: &DownloadTask) -> PathBuf {
-    task_work_dir_for(&task.target_dir, task.id)
+    let root = task_work_dir_for(&task.target_dir, task.id);
+    if task.generation == 0 {
+        root
+    } else {
+        root.join(format!("replacement-{}", task.generation))
+    }
 }
 
 pub fn task_work_root(target_dir: &Path) -> PathBuf {
@@ -149,7 +173,7 @@ pub fn ensure_task_work_dir(task: &DownloadTask) -> io::Result<PathBuf> {
 /// empty, remove it as well so completed/cancelled tasks leave no residue.
 pub fn cleanup_task_work_dir(task: &DownloadTask) -> io::Result<()> {
     let root = task_work_root(&task.target_dir);
-    let dir = task_work_dir(task);
+    let dir = task_work_dir_for(&task.target_dir, task.id);
     if dir.exists() {
         fs::remove_dir_all(&dir)?;
     }

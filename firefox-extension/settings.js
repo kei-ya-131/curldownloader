@@ -31,11 +31,31 @@
   const mode = document.getElementById('download-mode');
   const segments = document.getElementById('segments');
   function updateMode() {
-    segments.disabled = mode.value === 'smart';
+    segments.disabled = ['smart', 'single'].includes(mode.value);
     document.getElementById('concurrency-field').style.display = segments.disabled ? 'none' : '';
     document.getElementById('concurrency-label').textContent = mode.value === 'fixed' ? '並行下載目標' : '並行下載上限';
   }
-  mode.addEventListener('change', updateMode);
+  let siteRule = null;
+  let overridden = false;
+  function overrideMode() {
+    overridden = true;
+    if (siteRule) document.getElementById('site-rule').textContent = '只改今次下載。網站請求頻率限制仍然生效。';
+    updateMode();
+  }
+  mode.addEventListener('change', overrideMode);
+  segments.addEventListener('input', overrideMode);
+
+  function applyRule(response) {
+    if (!response?.siteRule || overridden) return;
+    siteRule = response.siteRule;
+    mode.value = siteRule.mode;
+    segments.value = siteRule.limit;
+    const note = document.getElementById('site-rule');
+    note.hidden = false;
+    note.textContent = '已套用網站規則，修改只影響今次下載。' +
+      (siteRule.per_second ? ' 每秒最多 ' + siteRule.per_second + ' 次請求。' : '');
+    updateMode();
+  }
 
   function fillForm(download, defaults) {
     document.getElementById('url').value = download.url || '';
@@ -59,7 +79,9 @@
       filename: document.getElementById('filename').value.trim(),
       targetDir: document.getElementById('target-dir').value.trim(),
       downloadMode: mode.value,
-      segments: segments.disabled && !segments.valueAsNumber ? 4 : segments.valueAsNumber,
+      inheritSite: !overridden && Boolean(siteRule),
+      siteOverride: Boolean(siteRule),
+      segments: mode.value === 'single' ? 1 : segments.disabled && !segments.valueAsNumber ? 4 : segments.valueAsNumber,
       proxy: {
         enabled: document.getElementById('proxy-enabled').checked,
         protocol: document.getElementById('proxy-protocol').value,
@@ -155,7 +177,9 @@
     retryButton.disabled = true;
     setStatus('正在等待 Curl Downloader…');
     try {
-      const response = await browser.runtime.sendMessage({ type: 'get-defaults', autoStart: Boolean(manual), startIntentUnixMs: manual ? Date.now() : undefined });
+      let site;
+      try { site = new URL(pending.download.url).hostname; } catch (_error) { /* no applicable host */ }
+      const response = await browser.runtime.sendMessage({ type: 'get-defaults', ...(site ? { site } : {}), autoStart: Boolean(manual), startIntentUnixMs: manual ? Date.now() : undefined });
       if (response && response.ok) {
         retryButton.hidden = true;
         return response;
@@ -177,6 +201,7 @@
   }
 
   function applyNativeDefaults(response) {
+    applyRule(response);
     if (response && response.ok && response.targetDir) {
       document.getElementById('target-dir').value = response.targetDir;
     }
@@ -274,6 +299,7 @@
         ...pending.download,
         targetDir: pending.download.targetDir || (nativeDefaults && nativeDefaults.targetDir) || ''
       }, defaults);
+      applyRule(nativeDefaults);
       if (nativeDefaults && nativeDefaults.ok === false && nativeDefaults.error) {
         setStatus(`${nativeDefaults.error}；請先啟動 Curl Downloader，完成註冊後按「重試」。`, 'error');
       } else {

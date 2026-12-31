@@ -1,6 +1,8 @@
 use super::*;
 use std::time::SystemTime;
 
+pub(super) const BACKOFF: [u64; 8] = [2, 4, 8, 16, 32, 120, 300, 900];
+
 pub(super) fn retry_delay(headers: &str) -> Duration {
     let value = headers
         .rsplit("\nHTTP/")
@@ -26,10 +28,21 @@ pub(super) fn retry_delay(headers: &str) -> Duration {
 
 #[derive(Default)]
 pub(super) struct Control {
+    pub last_raise: Option<Instant>,
+    pub previous_peak: f64,
+    pub sample: Option<(Instant, u64, usize)>,
+    pub attempted: bool,
+    pub rechecked: bool,
+    pub refreshed: bool,
+    pub dispatched: usize,
+    pub avoid_split: bool,
+    pub redirects: usize,
+    pub rate_wait: bool,
     pub tail_split: bool,
     pub history_key: Option<String>,
     pub target: usize,
     pub failures: usize,
+    pub strikes: usize,
     pub wait: Option<(Instant, Duration)>,
     pub recovery: Option<usize>,
     pub analysis: DownloadAnalysis,
@@ -47,6 +60,7 @@ impl Control {
     pub fn limit(&self, task: &DownloadTask) -> usize {
         let limit = usize::from(task.requested_segments);
         let preferred = match task.mode {
+            DownloadMode::Single => 1,
             DownloadMode::Smart => self.target.max(1),
             DownloadMode::Capped => self.target.max(1).min(limit),
             DownloadMode::Fixed | DownloadMode::Legacy => limit,
@@ -62,16 +76,16 @@ impl Control {
                 return Some(remaining);
             }
         }
-        if self.failures >= 5 {
+        if self.failures >= BACKOFF.len() {
             return None;
         }
-        let delay = Duration::from_secs(2 << self.failures).max(delay);
+        let delay = Duration::from_secs(BACKOFF[self.failures]).max(delay);
         self.failures += 1;
         let reduced = (self.limit(task) / 2).max(1);
         self.target = reduced;
         self.recovery = Some(reduced);
         self.wait = Some((Instant::now(), delay));
-        self.analysis.limited = true;
+        self.analysis.retries = self.failures;
         self.analysis.reason = format!(
             "暫時中斷或限流，等待 {} 秒後第 {} 次重試",
             delay.as_secs().max(1),
@@ -83,15 +97,17 @@ impl Control {
         Some(delay)
     }
 
-    // Sample complete, independently validated transfers only. The concurrency
-    // observed at the server can be smaller than the requested batch size.
+    // The observed overlap may be smaller than the requested batch size.
     pub fn observe(&mut self, mode: DownloadMode, concurrent: usize, bps: f64) {
         if self.waiting() || concurrent == 0 || !bps.is_finite() || bps <= 0.0 {
             return;
         }
         self.failures = 0;
         self.wait = None;
-        if let Some(limit) = self.recovery {
+        if !self.analysis.limited
+            && !self.rechecked
+            && let Some(limit) = self.recovery
+        {
             let next = limit.saturating_mul(2);
             self.recovery = (next < u16::MAX as usize).then_some(next);
         }
@@ -103,11 +119,15 @@ impl Control {
         }
         let previous = self.best_speed;
         if self.best_speed == 0.0
-            || bps >= self.best_speed * 1.05
-            || (concurrent < a.recommended && bps >= self.best_speed / 1.05)
+            || bps >= self.best_speed * 1.10
+            || (concurrent < a.recommended && bps >= self.best_speed / 1.10)
         {
             self.best_speed = bps;
             a.recommended = concurrent;
+        }
+        if self.rechecked || a.limited {
+            a.reason = "來源受限，保留較低並行數".into();
+            return;
         }
         if matches!(mode, DownloadMode::Fixed | DownloadMode::Legacy) {
             a.reason = "依指定數量及可用資源下載".into();
@@ -132,6 +152,12 @@ impl Control {
             }
             return;
         }
+        if self
+            .last_raise
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
         if let Some(deadline) = self.next_probe {
             if Instant::now() < deadline {
                 return;
@@ -139,12 +165,13 @@ impl Control {
             self.next_probe = None;
             self.best_speed = bps;
             a.recommended = concurrent;
+            self.last_raise = Some(Instant::now());
             self.target = (concurrent + 1).min(u16::MAX as usize);
             a.reason = "重新評估可用頻寬".into();
         } else if concurrent > a.recommended {
             self.low_gain_samples += 1;
             if self.low_gain_samples < 2 {
-                a.reason = "加速未達 5%，再取樣確認".into();
+                a.reason = "加速未達 10%，再取樣確認".into();
                 return;
             }
             self.low_gain_samples = 0;
@@ -153,11 +180,14 @@ impl Control {
             a.reason = "增加並行數後收益不足，保留較少傳輸".into();
         } else {
             self.low_gain_samples = 0;
-            let step = if previous > 0.0 && bps < previous * 1.25 {
-                1
-            } else {
+            let step = if previous == 0.0 || bps > previous * 1.5 {
                 concurrent
+            } else if bps >= previous * 1.25 {
+                concurrent.div_ceil(2)
+            } else {
+                1
             };
+            self.last_raise = Some(Instant::now());
             self.target = (concurrent + step).min(u16::MAX as usize);
             a.reason = "測試更多並行傳輸的收益".into();
         }
@@ -166,8 +196,56 @@ impl Control {
 
 impl Engine {
     pub(super) fn retry_transfer(&mut self, id: TaskId, outcome: &CurlOutcome) -> bool {
+        let Some(task) = self.task(id) else {
+            return false;
+        };
+        let proxy = task.proxy.enabled;
         let status = curl::parse_last_http_status(&outcome.headers);
+        let a = &mut self.controls.entry(id).or_default().analysis;
+        a.curl_code = Some(outcome.exit_code);
+        a.source_status = status.filter(|code| *code != 407);
+        if proxy && status == Some(407) {
+            a.proxy_status = Some(407);
+            self.stop_task_jobs(id);
+            self.queue.retain(|n| *n != id);
+            self.pending_start.remove(&id);
+            if let Some(task) = self.task_mut(id) {
+                task.proxy.password = None;
+                task.proxy.requires_password = true;
+                task.status = TaskStatus::NeedsProxyPassword;
+            }
+            let _ = self.persist();
+            self.publish_snapshot();
+            return true;
+        }
+        let c = self.controls.entry(id).or_default();
+        c.redirects = 0;
+        if matches!(status, Some(401 | 403 | 410))
+            && !c.refreshed
+            && !self.runtime_contexts.contains_key(&id)
+            && self.tasks.iter().any(|t| {
+                t.id == id
+                    && t.effective_url
+                        .as_ref()
+                        .is_some_and(|url| url != &t.original_url)
+                    && t.authorization == SourceAuthorization::Public
+            })
+        {
+            c.refreshed = true;
+            c.analysis.reason = "從原始入口重新取得連結並核對版本".into();
+            self.stop_task_jobs(id);
+            self.queue.retain(|n| *n != id);
+            if let Some(t) = self.task_mut(id) {
+                t.status = TaskStatus::Queued;
+                t.effective_url = None;
+                t.recheck = !t.segments.is_empty();
+            }
+            self.pending_start.insert(id);
+            let _ = self.persist();
+            return true;
+        }
         if !(matches!(status, Some(429 | 503))
+            || proxy && status.is_none() && matches!(outcome.exit_code, 5 | 35 | 97)
             || matches!(outcome.exit_code, 6 | 7 | 18 | 28 | 52 | 55 | 56 | 92)
                 && !matches!(status, Some(401 | 403 | 407)))
         {
@@ -179,9 +257,37 @@ impl Engine {
         let task = &self.tasks[idx];
         let c = self.controls.entry(id).or_default();
         let delay = retry_delay(&outcome.headers);
+        let was_waiting = c.waiting();
         let waiting = c.throttle(task, delay);
         if matches!(status, Some(429 | 503)) {
+            if !was_waiting {
+                c.strikes += 1;
+            }
+            c.analysis.limited = true;
             let key = site_key(task);
+            self.windows.entry(key.clone()).or_default().restricted = true;
+            if !delay.is_zero()
+                && !self
+                    .runtime_contexts
+                    .get(&id)
+                    .is_some_and(RequestContext::incognito)
+            {
+                let now = current_unix_ms();
+                self.deadlines.retain(|_, end| *end > now);
+                let at = now.saturating_add(delay.as_millis().min(u64::MAX as u128) as u64);
+                let end = self.deadlines.entry(key.clone()).or_default();
+                *end = (*end).max(at);
+                if storage::save_json(
+                    &self.state_path.with_file_name("site-deadlines.json"),
+                    &self.deadlines,
+                )
+                .is_err()
+                {
+                    let _ = self.events.send(EngineEvent::Fatal(
+                        "未能保存網站等待期限，請勿提早重新啟動".into(),
+                    ));
+                }
+            }
             let remaining = self
                 .cooldowns
                 .get(&key)
@@ -192,6 +298,7 @@ impl Engine {
                 key,
                 (Instant::now(), remaining.max(waiting.unwrap_or(delay))),
             );
+            self.note_restriction(id, false);
         }
         if waiting.is_none() {
             self.fail_task(
@@ -199,7 +306,7 @@ impl Engine {
                 task_error(
                     ErrorKind::Network,
                     "自動重試已達上限",
-                    "連續五次重試失敗，已保留進度",
+                    "連續八次重試失敗，已保留進度",
                     "手動恢復",
                 ),
             );
@@ -212,6 +319,13 @@ impl Engine {
 }
 
 pub(super) fn site_key(task: &DownloadTask) -> String {
+    let url = task.effective_url.as_deref().unwrap_or(&task.original_url);
+    let origin = url::Url::parse(url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_default();
+    curl::sha256_hex(origin.as_bytes())
+}
+pub(super) fn route_key(task: &DownloadTask) -> String {
     let url = task.effective_url.as_deref().unwrap_or(&task.original_url);
     let origin = url::Url::parse(url)
         .map(|u| u.origin().ascii_serialization())
@@ -238,7 +352,8 @@ impl Engine {
         let target = self
             .controls
             .get(&task.id)
-            .map_or_else(|| Control::default().limit(task), |c| c.limit(task));
+            .map_or_else(|| Control::default().limit(task), |c| c.limit(task))
+            .min(self.site_limits(task).0);
         if task.mode == DownloadMode::Legacy {
             target.min(usize::from(self.settings.max_curl_processes.max(1)))
         } else {

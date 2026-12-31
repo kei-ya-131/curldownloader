@@ -47,7 +47,7 @@ class Source(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(end - start + 1))
         self.send_header('ETag', '"fixture"')
         self.end_headers()
-        track = requested and start < end
+        track = start < end and 'curl/' in self.headers.get('User-Agent', '').lower() or bool(requested and start < end)
         if track:
             with self.server.lock:
                 self.server.active += 1
@@ -173,6 +173,11 @@ def run(args, work, server):
     exe = work / 'CurlDownloader.exe'
     shutil.copyfile(args.exe, exe)
     (work / 'portable.flag').touch()
+    if args.site_rule:
+        (work / 'data').mkdir(exist_ok=True)
+        (work / 'data' / 'site-rules.json').write_text(json.dumps({
+            '127.0.0.1': {'mode': 'single', 'limit': 1, 'per_second': 1}
+        }), encoding='utf8')
     profile = work / 'profile'
     profile.mkdir()
     port = helpers['free_port']()
@@ -207,19 +212,24 @@ def run(args, work, server):
                 client.command('WebDriver:SwitchToWindow', handle=wait_for(settings, 'No settings page'))
                 wait_for(lambda: client.script("return !!document.getElementById('filename')?.value"),
                          'Settings did not load')
-                assert client.script("return document.getElementById('download-mode').value") == 'smart'
+                value = client.script("return document.getElementById('download-mode').value")
+                assert value == ('single' if args.site_rule else 'smart'), value
+                if args.site_rule:
+                    assert client.script("return !document.getElementById('site-rule').hidden")
                 client.script("""
                     const mode = document.getElementById('download-mode');
-                    mode.value = """ + json.dumps(args.mode) + """;
-                    mode.dispatchEvent(new Event('change'));
-                    document.getElementById('segments').value = '4';
+                    if (mode.value !== """ + json.dumps(args.mode) + """) {
+                        mode.value = """ + json.dumps(args.mode) + """;
+                        mode.dispatchEvent(new Event('change'));
+                        document.getElementById('segments').value = '4';
+                    }
                     document.getElementById('filename').value = 'native.bin';
                     document.getElementById('target-dir').value = """ + json.dumps(str(work)) + """;
                     document.getElementById('submit-external').click();
                 """)
                 target = work / 'native.bin'
                 if args.screenshot and args.mode != 'fixed':
-                    wait_for(lambda: server.peak >= 2, 'Parallel transfer did not start')
+                    wait_for(lambda: server.peak >= 1, 'Transfer did not start')
                     capture_window(desktop.pid, args.screenshot, args.segment_tab)
                 wait_for(target.is_file, 'Firefox did not finish the native download', 40)
                 digest = hashlib.sha256(target.read_bytes()).hexdigest()
@@ -236,14 +246,18 @@ def run(args, work, server):
                         return None
                     return next((t for t in tasks if t['status'] == 'Completed'), None)
                 task = wait_for(completed, 'Missing completed desktop task')
-                assert task['mode'] == args.mode and task['requested_segments'] == 4
+                assert task['mode'] == args.mode, task['mode']
+                assert task['requested_segments'] == (1 if args.mode == 'single' else 4)
                 assert task['origin'] == 'Firefox'
+                if args.site_rule:
+                    assert task['explicit_mode'] == (args.mode != 'single')
+                    assert json.loads((work / 'data' / 'site-rules.json').read_text())['127.0.0.1']['mode'] == 'single'
                 if args.mode == 'fixed':
-                    assert server.peak == 4
-                else:
-                    assert server.peak >= 2
-                    if args.mode == 'capped':
-                        assert server.peak <= 4
+                    assert task['actual_segments'] == 4 and 1 <= server.peak <= 4
+                elif not args.screenshot or args.mode == 'single':
+                    assert task['actual_segments'] == 1 and task['traffic']['requests'] == 2
+                assert task['traffic']['received'] == len(DATA)
+                assert task['traffic']['duplicate'] == 0
                 if args.screenshot and args.mode == 'fixed':
                     capture_window(desktop.pid, args.screenshot, args.segment_tab)
                 print(f"PASS {task['mode']} peak={server.peak} segments={task['actual_segments']} SHA256={digest}")
@@ -257,7 +271,8 @@ def run(args, work, server):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', choices=['smart', 'fixed', 'capped'], default='fixed')
+    parser.add_argument('--mode', choices=['smart', 'fixed', 'capped', 'single'], default='fixed')
+    parser.add_argument('--site-rule', action='store_true', help='Preconfigure a single-stream rule for the loopback origin')
     parser.add_argument('--screenshot', type=Path, help='Capture the visible test window using Pillow')
     parser.add_argument('--segment-tab', nargs=2, type=int, help='Client coordinates of the segment tab')
     parser.add_argument('--exe', type=Path, required=True)

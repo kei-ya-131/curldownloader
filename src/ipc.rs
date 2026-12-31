@@ -160,6 +160,8 @@ pub enum IpcRequest {
     },
     GetDefaults {
         request_id: String,
+        #[serde(default)]
+        site: Option<String>,
     },
     PickFolder {
         request_id: String,
@@ -203,6 +205,8 @@ pub enum IpcRequest {
         requested_segments: u32,
         #[serde(default)]
         download_mode: DownloadMode,
+        #[serde(default)]
+        inherit_site: bool,
         proxy: WireProxy,
         #[serde(default)]
         request_context: Option<WireRequestContext>,
@@ -242,7 +246,7 @@ impl IpcRequest {
     pub fn request_id(&self) -> &str {
         match self {
             Self::Ping { request_id }
-            | Self::GetDefaults { request_id }
+            | Self::GetDefaults { request_id, .. }
             | Self::PickFolder { request_id }
             | Self::ListTasks { request_id }
             | Self::ShowWindow { request_id }
@@ -271,6 +275,8 @@ pub enum IpcResponse {
     },
     Defaults {
         request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        site_rule: Option<crate::model::SiteRule>,
         target_dir: String,
     },
     Folder {
@@ -767,7 +773,7 @@ fn dispatch_request(
             | IpcRequest::CancelTask { request_id, .. }
             | IpcRequest::RefreshFirefoxAuthorization { request_id, .. }
             | IpcRequest::PickFolder { request_id }
-            | IpcRequest::GetDefaults { request_id }
+            | IpcRequest::GetDefaults { request_id, .. }
             | IpcRequest::ListTasks { request_id }
             | IpcRequest::ShutdownManual { request_id }
             | IpcRequest::Ping { request_id } => action_error(
@@ -782,7 +788,14 @@ fn dispatch_request(
             request_id,
             ok: true,
         },
-        IpcRequest::GetDefaults { request_id } => IpcResponse::Defaults {
+        IpcRequest::GetDefaults { request_id, site } => IpcResponse::Defaults {
+            site_rule: site.and_then(|host| {
+                let (response, rx) = std::sync::mpsc::channel();
+                commands
+                    .send(EngineCommand::LookupSite { host, response })
+                    .ok()?;
+                rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+            }),
             request_id,
             target_dir: last_download_dir
                 .lock()
@@ -945,6 +958,7 @@ fn dispatch_request(
             target_dir,
             requested_segments,
             download_mode,
+            inherit_site,
             proxy,
             request_context,
         } => {
@@ -983,6 +997,7 @@ fn dispatch_request(
             if commands
                 .send(EngineCommand::AddConfiguredWithOrigin {
                     task: ConfiguredTask {
+                        inherit_site,
                         url,
                         filename,
                         target_dir: target_dir.clone(),
@@ -1755,6 +1770,7 @@ mod tests {
                 filename: "file.bin".into(),
                 target_dir: r"C:\Downloads".into(),
                 requested_segments: 1,
+                inherit_site: false,
                 download_mode: DownloadMode::Legacy,
                 proxy: WireProxy::direct(),
                 request_context: Some(WireRequestContext {
@@ -1825,6 +1841,7 @@ mod tests {
             filename: "file.bin".into(),
             target_dir: r"C:\Downloads".into(),
             requested_segments: 1,
+            inherit_site: false,
             download_mode: DownloadMode::Legacy,
             proxy: WireProxy::direct(),
             request_context: None,

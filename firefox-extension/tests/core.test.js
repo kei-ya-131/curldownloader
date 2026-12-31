@@ -69,6 +69,12 @@ test('enqueue message serializes the complete proxy form', () => {
   assert.equal(message.download_mode, 'smart');
   const capped = core.buildEnqueueMessage({ url: message.url }, { downloadMode: 'capped', segments: 65535 }, 'capped');
   assert.equal(capped.download_mode, 'capped');
+  const single = core.buildEnqueueMessage({ url: message.url }, { downloadMode: 'single', segments: 1 }, 'single');
+  assert.equal(single.download_mode, 'single');
+  assert.equal(single.requested_segments, 1);
+  const inherited = core.buildEnqueueMessage({ url: message.url }, { downloadMode: 'single', segments: 1, inheritSite: true }, 'rule');
+  assert.equal(inherited.inherit_site, true);
+  assert.equal(single.inherit_site, undefined);
   assert.equal(capped.requested_segments, 65535);
   assert.throws(() => core.buildEnqueueMessage({ url: message.url }, { downloadMode: 'fixed', segments: 65536 }, 'bad'));
   assert.equal(message.url, 'https://example.test/a.zip');
