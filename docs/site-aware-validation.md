@@ -57,4 +57,6 @@ node --test firefox-extension/tests/*.test.js
 
 ## Windows 桌面驗收
 
-隔離測試 EXE 通過系統匣雙擊還原及 `show_window` 顯示原視窗。原始背景控制器測試在前景焦點斷言逾時。獨立診斷期間同一工作階段有 LogonUI，整段未取得任何前景視窗。臨時診斷副本保留該失敗並延後回報，確認手動關閉、被動查詢、明確重啟及檔案解鎖均完成。未修改正式測試或視窗焦點邏輯。測試後未發現殘留的 CurlDownloader 程序或臨時 Firefox Native host 註冊。前景置頂仍需在解鎖桌面重跑原測試。
+隔離測試 EXE 通過系統匣雙擊還原及 `show_window` 顯示原視窗。原始背景控制器測試在前景焦點斷言逾時。獨立診斷期間同一工作階段有 LogonUI，整段未取得任何前景視窗。臨時診斷副本保留該失敗並延後回報，確認手動關閉、被動查詢、明確重啟及檔案解鎖均完成。未修改正式測試或視窗焦點邏輯。
+
+解鎖桌面後，以同一個隔離測試 EXE 重跑原版 `scripts/test-minimized-background-controller.ps1`，完整通過並以退出碼 0 結束。確認系統匣雙擊可還原視窗，`show_window` 能將同一視窗帶到最前。手動關閉、被動查詢、明確重啟及檔案解鎖亦全部通過。測試後未發現殘留的 CurlDownloader 程序或臨時 Firefox Native host 註冊。
